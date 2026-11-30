@@ -595,6 +595,41 @@ class XixiClient:
             logger.debug(f"[bili_live] UID {uid} 查房间失败: {exc}")
             return None
 
+    async def get_followers(self, uid: int) -> int:
+        """查主播粉丝数。
+
+        注意：Master/info 接口已不再返回 follower_num（B 站改过），
+        改用 x/relation/stat，它稳定返回 follower 字段。
+
+        Returns:
+            粉丝数；查询失败返回 0
+        """
+        if aiohttp is None or not uid:
+            return 0
+        url = f"https://api.bilibili.com/x/relation/stat?vmid={int(uid)}"
+        try:
+            tmo = aiohttp.ClientTimeout(total=min(self.timeout, 10))
+            async with aiohttp.ClientSession(timeout=tmo) as sess:
+                async with sess.get(
+                    url,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+                        ),
+                        "Referer": "https://space.bilibili.com/",
+                    },
+                ) as resp:
+                    if resp.status != 200:
+                        return 0
+                    j = await resp.json(content_type=None)
+            if (j or {}).get("code") != 0:
+                return 0
+            return int(((j.get("data") or {}).get("follower")) or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[bili_live] 粉丝数 {uid} 失败: {exc}")
+            return 0
+
     async def get_master_brief_by_uid(self, uid: int) -> dict:
         """查主播的昵称 + 头像（一次请求拿两个字段）。
 
