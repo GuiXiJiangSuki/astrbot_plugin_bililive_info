@@ -2195,12 +2195,42 @@ def render_live_sub_list(
         H += sect_h + len(offline) * row_h
     H = int(H + 46)
 
-    img = Image.new("RGB", (P(width), P(H)), BG)
+    # ── 宽度自适应（和 render_sub_list 同样的思路）──
+    # 不按内容估算就会固定 1000px，右侧留一大片空白，
+    # 手机上看图会被压缩得看不清字。
+    def _text_px(txt: str, px: int, bold: bool = False) -> int:
+        """粗略估算文字宽度（中文按 1.08em，英文按 0.58em）。"""
+        n = 0.0
+        for ch in str(txt or ""):
+            n += 1.08 if ord(ch) > 0x2E80 else 0.58
+        return int(n * px)
+
+    AV_W = 36 + 12          # 头像直径 + 间距
+    need = 340              # 最小宽度
+
+    for r in rows:
+        nm = str(r.get("uname") or "")
+        uid = str(r.get("uid") or "")
+        rid = str(int(r.get("room_id") or 0))
+        # 第一行：状态点 + 主播名 + @全体 + 直播✓ + 动态✓
+        line1 = 7 + _text_px(nm, 12) + 9
+        if r.get("at_all"):
+            line1 += _text_px("@全体", 9) + 16
+        line1 += (_text_px("直播✓", 9) + 15) * 2
+        # 第二行：UID · 房间 · 由 XXX 订阅
+        meta = f"UID {uid} · 房间 {rid}"
+        if r.get("added_by"):
+            meta += f" · 由 {r.get('added_by')} 订阅"
+        line2 = _text_px(meta, 10)
+        need = max(need, AV_W + max(line1, line2) + 32)
+
+    W = max(360, min(int(width), need + PAD * 2))
+    img = Image.new("RGB", (P(W), P(H)), BG)
     d = ImageDraw.Draw(img)
 
     x = P(28)
     y = P(26)
-    w = P(width) - x * 2
+    w = P(W) - x * 2
 
     AV = P(36)          # 头像直径
     TX = AV + P(12)     # 文字起始偏移
