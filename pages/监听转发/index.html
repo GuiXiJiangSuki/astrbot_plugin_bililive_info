@@ -162,9 +162,92 @@
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   .toast.ok { border-color: rgba(63,185,80,.4); color: #7ee787; }
   .toast.err { border-color: rgba(248,81,73,.4); color: #ff9b95; }
+
+  /* == 顶部选项卡 == */
+  .tabs {
+    display: flex; gap: 4px; margin-bottom: 20px;
+    border-bottom: 1px solid var(--line);
+  }
+  .tabs button {
+    border: 0; background: transparent; color: var(--sub);
+    font-family: inherit; font-size: 13.5px; font-weight: 550;
+    padding: 10px 18px; cursor: pointer; position: relative;
+    border-radius: 8px 8px 0 0; transition: .16s;
+  }
+  .tabs button:hover { color: var(--text); background: var(--card); }
+  .tabs button.on { color: var(--brand); background: var(--card); }
+  .tabs button.on::after {
+    content: ''; position: absolute; left: 12px; right: 12px; bottom: -1px;
+    height: 2px; background: var(--brand); border-radius: 2px 2px 0 0;
+  }
+  .tabs .badge {
+    display: inline-block; min-width: 17px; padding: 0 5px;
+    margin-left: 6px; border-radius: 9px;
+    background: rgba(255,158,205,.18); color: var(--brand);
+    font-size: 10.5px; line-height: 17px; text-align: center;
+  }
+  .group-head .ginfo { flex: 1; min-width: 0; }
+  .group-head .gname {
+    font-size: 13px; font-weight: 600; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .group-head .gid {
+    font-size: 10.5px; color: var(--faint); margin-top: 2px;
+    font-family: ui-monospace, "SF Mono", Consolas, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .pane { display: none; }
+  .pane.on { display: block; }
+  /* ── 通知开关按钮 ── */
+  .switches { display: flex; gap: 6px; align-items: center; }
+  .sw {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border-radius: 6px; cursor: pointer;
+    font-family: inherit; font-size: 11.5px; line-height: 1.2;
+    border: 1px solid var(--line); background: var(--card-2);
+    color: var(--sub); transition: .15s; white-space: nowrap;
+  }
+  .sw:hover { border-color: #333d4a; }
+  .sw:disabled { opacity: .5; cursor: not-allowed; }
+  .sw-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--faint); flex: 0 0 7px; transition: .15s;
+  }
+  .sw.on {
+    border-color: rgba(63,185,80,.42);
+    background: rgba(63,185,80,.12);
+    color: #7ee787;
+  }
+  .sw.on .sw-dot { background: var(--ok); box-shadow: 0 0 5px rgba(63,185,80,.6); }
+  .sw.off { color: var(--faint); opacity: .75; }
+
+  /* 事件类型开关 */
+  .kinds-box { display: flex; gap: 4px; align-items: center; flex-wrap: nowrap; }
+  .ksw {
+    padding: 3px 7px; border-radius: 5px; cursor: pointer;
+    font-family: inherit; font-size: 11px; line-height: 1.2;
+    border: 1px solid var(--line); background: var(--card-2);
+    color: var(--faint); transition: .15s; white-space: nowrap;
+  }
+  .ksw:hover { border-color: #333d4a; }
+  .ksw:disabled { opacity: .5; cursor: not-allowed; }
+  .ksw.on {
+    border-color: rgba(63,185,80,.42);
+    background: rgba(63,185,80,.12);
+    color: #7ee787;
+  }
+  .ksw.off { opacity: .6; }
+
 </style>
 </head>
 <body>
+  <div class="tabs" id="tabs">
+    <button data-pane="relay" class="on">监听转发</button>
+    <button data-pane="subs">B站订阅</button>
+  </div>
+
+  <div class="pane on" id="pane-relay">
+
   <div class="head">
     <h1>监听转发</h1>
     <p>汐汐工具箱的直播间事件（礼物 / 醒目留言 / 盲盒 / 上舰）会实时转发到对应群。</p>
@@ -172,20 +255,55 @@
 
   <div class="toolbar">
     <button class="btn" id="refresh">刷新</button>
-    <button class="btn" id="copy-all">复制全部群号</button>
+    <select class="btn" id="relay-group" style="padding:7px 10px;cursor:pointer;min-width:230px">
+      <option value="">（暂无群）</option>
+    </select>
+    <input class="btn" id="relay-target" placeholder="主播UID 或 房间号"
+           style="width:170px;padding:7px 10px;cursor:text" />
+    <button class="btn primary" id="relay-add-btn">添加转发</button>
     <span id="meta" style="font-size:11.5px;color:var(--faint)"></span>
   </div>
 
   <div id="list"></div>
 
   <div class="foot">
-    添加：在群里发 <code>/添加监听转发 &lt;房间号&gt;</code><br />
-    撤销：在群里发 <code>/撤销监听转发 &lt;房间号&gt;</code>，或用上面的删除按钮
+    也可以在群里发 <code>/添加监听转发 &lt;房间号&gt;</code>、<code>/撤销监听转发 &lt;房间号&gt;</code>
   </div>
+
+
+    </div>
+
+  <div class="pane" id="pane-subs">
+
+  <div class="head">
+    <h1>B站订阅</h1>
+    <p>订阅后，主播开播和下播时会自动往群里推通知。可在插件设置里开关封面图、修改文案模板。</p>
+  </div>
+
+  <div class="toolbar">
+    <button class="btn" id="subs-refresh">刷新</button>
+    <select class="btn" id="subs-group" style="padding:7px 10px;cursor:pointer;min-width:230px">
+      <option value="">（暂无群）</option>
+    </select>
+    <input class="btn" id="subs-target" placeholder="主播UID 或 房间号"
+           style="width:170px;padding:7px 10px;cursor:text" />
+    <button class="btn primary" id="subs-add">添加订阅</button>
+    <span id="subs-meta" style="font-size:11.5px;color:var(--faint)"></span>
+  </div>
+
+  <div id="subs-list"></div>
+
+  <div class="foot">
+    也可以直接在群里发 <code>/B站订阅 &lt;UID|房间号&gt;</code>、<code>/取消订阅 &lt;UID|房间号&gt;</code>、<code>/订阅列表</code>
+  </div>
+
+    </div>
 
   <div class="toast" id="toast"></div>
 
 <script type="module">
+
+
 const bridge = window.AstrBotPluginPage || {};
 const $ = (s) => document.querySelector(s);
 
@@ -212,26 +330,139 @@ function fmtTime(ms) {
 
 function unwrap(r) { return r && r.data ? r.data : r; }
 
+// 等 bridge（AstrBot 注入的 window.AstrBotPluginPage）就绪
+// 它靠 postMessage 和父窗口通信，页面刚加载时可能还没挂上
+let _bridgePromise = null;
+function waitBridge(timeoutMs = 2000) {
+  if (_bridgePromise) return _bridgePromise;
+  _bridgePromise = new Promise((resolve) => {
+    const t0 = Date.now();
+    (function tick() {
+      const b = window.AstrBotPluginPage || window.AstrBotPluginView;
+      if (b && (b.apiGet || b.apiRequest)) {
+        // 有 ready() 就等它 resolve
+        if (typeof b.ready === 'function') {
+          Promise.race([
+            b.ready(),
+            new Promise((r) => setTimeout(r, 3000)),
+          ]).then(() => resolve(b)).catch(() => resolve(b));
+        } else {
+          resolve(b);
+        }
+        return;
+      }
+      if (Date.now() - t0 > timeoutMs) {
+        // 超时：返回空对象，走 fetch 退化路径
+        resolve({});
+        return;
+      }
+      setTimeout(tick, 100);
+    })();
+  });
+  return _bridgePromise;
+}
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(label + ' 超时（' + ms + 'ms）')), ms)
+    ),
+  ]);
+}
+
+// B 站 CDN 有防盗链，浏览器直连会 403 → 走后端代理
+// （只代理 hdslb.com 的图，其它原样返回）
+const PLUGIN_BASE = 'astrbot_plugin_bililive_info';
+function faceUrl(u) {
+  const src = String(u || '').trim();
+  if (!src) return '';
+  // 后端已转成 data URI，直接用
+  if (src.startsWith('data:')) return src;
+  // 兜底：万一还是 http 地址，走后端代理
+  if (/^https?:\/\/(i0|i1|i2)\.hdslb\.com\//.test(src)) {
+    return '/api/v1/plugins/extensions/' + PLUGIN_BASE +
+      '/img-proxy?u=' + encodeURIComponent(src);
+  }
+  return src;
+}
+
+// 空值安全的事件绑定：元素不存在就跳过，不抛错
+function onSafe(selector, event, handler) {
+  const el = document.querySelector(selector);
+  if (!el) {
+    console.warn('[page] 元素不存在，跳过绑定:', selector);
+    return null;
+  }
+  el.addEventListener(event, handler);
+  return el;
+}
+
+// AstrBot 的登录 token 存在 localStorage，接口需要 Authorization: Bearer <token>
+// （主界面是劫持了 window.fetch 自动加的，但插件页在 iframe 里拿不到，必须手动加）
+function authHeaders(extra) {
+  const h = Object.assign({ 'Accept': 'application/json' }, extra || {});
+  try {
+    const tk = window.localStorage.getItem('token');
+    if (tk) h['Authorization'] = 'Bearer ' + tk;
+    const loc = window.localStorage.getItem('astrbot-locale');
+    if (loc) h['Accept-Language'] = loc;
+  } catch (_) {}
+  return h;
+}
+
+
 async function apiGet(path) {
-  if (bridge.apiGet) return unwrap(await bridge.apiGet(path));
-  if (bridge.apiRequest) return unwrap(await bridge.apiRequest(path, { method: 'GET' }));
-  // 退化：直连（AstrBot 的 web 端口也会代理插件路由）
-  const r = await fetch('/api/plug/astrbot_plugin_bililive_info/' + path);
-  return unwrap(await r.json());
+  // ① 优先同源直连：页面本身由 AstrBot 同源提供，fetch 会自动带上登录 cookie
+  for (const base of ['/api/v1/plugins/extensions/astrbot_plugin_bililive_info/', '/api/plug/astrbot_plugin_bililive_info/']) {
+    try {
+      const resp = await withTimeout(
+        fetch(base + path, { credentials: 'same-origin', headers: authHeaders() }),
+        6000, 'GET ' + path
+      );
+      if (resp.status === 401 || resp.status === 403) continue; // 这条路没鉴权，换下一条
+      const j = await resp.json();
+      if (j && j.status === 'error') throw new Error(j.message || '接口错误');
+      return unwrap(j);
+    } catch (e) {
+      if (String(e && e.message).indexOf('超时') >= 0) throw e;
+      // 其它错误：继续尝试
+    }
+  }
+  // ② 兜底：AstrBot bridge（iframe postMessage）
+  const br = await waitBridge(4000);
+  if (br.apiGet) return unwrap(await withTimeout(br.apiGet(path), 10000, 'GET ' + path));
+  throw new Error('无法访问插件接口（直连和 bridge 都失败）');
 }
 
 async function apiPost(path, data) {
-  if (bridge.apiPost) return unwrap(await bridge.apiPost(path, data));
-  if (bridge.apiRequest) return unwrap(await bridge.apiRequest(path, { method: 'POST', data }));
-  const r = await fetch('/api/plug/astrbot_plugin_bililive_info/' + path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data || {}),
-  });
-  return unwrap(await r.json());
+  const body = JSON.stringify(data || {});
+  for (const base of ['/api/v1/plugins/extensions/astrbot_plugin_bililive_info/', '/api/plug/astrbot_plugin_bililive_info/']) {
+    try {
+      const resp = await withTimeout(
+        fetch(base + path, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body,
+        }),
+        15000, 'POST ' + path
+      );
+      if (resp.status === 401 || resp.status === 403) continue;
+      const j = await resp.json();
+      if (j && j.status === 'error') throw new Error(j.message || '接口错误');
+      return unwrap(j);
+    } catch (e) {
+      if (String(e && e.message).indexOf('超时') >= 0) throw e;
+    }
+  }
+  const br = await waitBridge(4000);
+  if (br.apiPost) return unwrap(await withTimeout(br.apiPost(path, data), 15000, 'POST ' + path));
+  throw new Error('无法访问插件接口（直连和 bridge 都失败）');
 }
 
 let current = { groups: [], total: 0, prefix: true, giftMin: 0 };
+
 
 function render() {
   const box = $('#list');
@@ -253,7 +484,10 @@ function render() {
       <div class="group">
         <div class="group-head">
           <span class="ico">👥</span>
-          <span class="gid">群 ${esc(g.group)}</span>
+          <div class="ginfo">
+            <div class="gname">${g.groupName ? esc(g.groupName) : '未知群名'}</div>
+            <div class="gid">群号 ${esc(g.group)}</div>
+          </div>
           <span class="cnt">${rooms.length} 个直播间</span>
         </div>
         ${rooms.map((r) => {
@@ -272,13 +506,27 @@ function render() {
           return `
             <div class="row">
               ${r.face
-                ? `<img class="face" src="${esc(r.face)}" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=\\'face-ph\\'>🎭</div>'" />`
+                ? `<img class="face js-face" src="${faceUrl(r.face)}" referrerpolicy="no-referrer-when-downgrade" data-fb="🎭" />`
                 : '<div class="face-ph">🎭</div>'}
               <div class="who">
                 <div class="nm">${esc(name)}</div>
                 <div class="sub">${subBits.join(' · ')}</div>
               </div>
               ${liveTag}
+              <div class="kinds-box">
+                ${[
+                  ['danmaku', '弹幕'],
+                  ['gift', '礼物'],
+                  ['sc', 'SC'],
+                  ['blindbox', '盲盒'],
+                  ['guard', '航海'],
+                ].map(([k, label]) => {
+                  const on = r.kinds && r.kinds[k] !== false;
+                  return `<button class="ksw ${on ? 'on' : 'off'} relay-kind-sw"
+                                  data-group="${esc(g.group)}" data-room="${r.roomId}"
+                                  data-kind="${k}" title="切换 ${label} 转发">${label}</button>`;
+                }).join('')}
+              </div>
               <div class="price-box">
                 <label>≥¥</label>
                 <input class="price-in" type="number" min="0" step="0.1"
@@ -293,6 +541,32 @@ function render() {
         }).join('')}
       </div>`;
   }).join('');
+
+  // ── 事件类型开关（弹幕/礼物/SC/盲盒/航海）──
+  box.querySelectorAll('.relay-kind-sw').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const gid = btn.getAttribute('data-group');
+      const rid = Number(btn.getAttribute('data-room'));
+      const kind = btn.getAttribute('data-kind');
+      const isOn = btn.classList.contains('on');
+      const next = !isOn;
+
+      btn.disabled = true;
+      try {
+        const r = await apiPost('relay-set-kind', {
+          group: gid, room: rid, kind, enabled: next ? 1 : 0,
+        });
+        if (r && r.success === false) throw new Error(r.message || '保存失败');
+        btn.classList.toggle('on', next);
+        btn.classList.toggle('off', !next);
+        toast(btn.textContent.trim() + (next ? ' 已开启转发' : ' 已关闭转发'), 'ok');
+      } catch (e) {
+        toast('保存失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
 
   // ── 金额门槛：改动即显示保存按钮 ──
   box.querySelectorAll('.price-in').forEach((inp) => {
@@ -398,25 +672,296 @@ async function load() {
   }
 }
 
-$('#refresh').addEventListener('click', async () => {
+onSafe('#refresh', 'click', async () => {
   $('#refresh').disabled = true;
   await load();
   $('#refresh').disabled = false;
   toast('已刷新', 'ok');
 });
 
-$('#copy-all').addEventListener('click', async () => {
-  const ids = (current.groups || []).map((g) => g.group);
-  if (!ids.length) return toast('没有可复制的群号', 'err');
+
+
+// ══════════════════════════════════════════════════════════
+//  B站订阅
+// ══════════════════════════════════════════════════════════
+
+let subsCurrent = { groups: [], total: 0 };
+
+function renderSubs() {
+  const box = $('#subs-list');
+  const groups = subsCurrent.groups || [];
+
+  if (!groups.length) {
+    box.innerHTML = `
+      <div class="empty">
+        <b>还没有B站订阅</b>
+        在上面的输入框填「主播UID 或 房间号」+「群 openid」，点「添加订阅」<br />
+        或者到群里发 <code>/B站订阅 &lt;UID|房间号&gt;</code>
+      </div>`;
+    return;
+  }
+
+  box.innerHTML = groups.map((g) => {
+    const rooms = g.rooms || [];
+    return `
+      <div class="group">
+        <div class="group-head">
+          <span class="ico">👥</span>
+          <div class="ginfo">
+            <div class="gname">${g.groupName ? esc(g.groupName) : '未知群名'}</div>
+            <div class="gid">群号 ${esc(g.group)}</div>
+          </div>
+          <span class="cnt">${rooms.length} 个订阅</span>
+        </div>
+        ${rooms.map((r) => {
+          const name = r.uname || ('UID ' + r.uid);
+          const subBits = [`UID <code>${esc(r.uid)}</code>`];
+          if (r.roomId) subBits.push(`房间 <code>${r.roomId}</code>`);
+          if (r.addedBy) subBits.push('由 ' + esc(r.addedBy) + ' 订阅');
+          const liveTag = r.live
+            ? '<span class="state live">● 直播中</span>'
+            : '<span class="state off">未开播</span>';
+          return `
+            <div class="row">
+              ${r.face
+                ? `<img class="face js-face" src="${faceUrl(r.face)}" referrerpolicy="no-referrer-when-downgrade" data-fb="🎭" />`
+                : '<div class="face-ph">🎭</div>'}
+              <div class="who">
+                <div class="nm">${esc(name)}${r.atAll ? ' <span style="color:var(--warn);font-size:11px">@全体</span>' : ''}</div>
+                <div class="sub">${subBits.join(' · ')}</div>
+              </div>
+              ${liveTag}
+              <div class="switches">
+                <button class="sw ${r.notifyLive ? 'on' : 'off'} subs-sw"
+                        data-origin="${esc(g.origin)}" data-uid="${esc(r.uid)}" data-kind="live"
+                        title="点击切换直播通知（开播/下播）">
+                  <span class="sw-dot"></span>直播通知
+                </button>
+                <button class="sw ${r.notifyDynamic ? 'on' : 'off'} subs-sw"
+                        data-origin="${esc(g.origin)}" data-uid="${esc(r.uid)}" data-kind="dynamic"
+                        title="点击切换动态通知（视频/图文/转发）">
+                  <span class="sw-dot"></span>动态通知
+                </button>
+              </div>
+              <button class="del subs-del" data-origin="${esc(g.origin)}" data-uid="${esc(r.uid)}">删除</button>
+            </div>`;
+        }).join('')}
+      </div>`;
+  }).join('');
+
+  // 头像加载失败 → 换成占位图（B 站 CDN 有时会 403）
+  box.querySelectorAll('img.js-face').forEach((img) => {
+    img.addEventListener('error', function () {
+      const fb = this.getAttribute('data-fb') || '🎭';
+      this.outerHTML = '<div class="face-ph">' + fb + '</div>';
+    });
+  });
+
+  // 通知开关：点击切换（直播通知 / 动态通知）
+  box.querySelectorAll('.subs-sw').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const origin = btn.getAttribute('data-origin');
+      const uid = btn.getAttribute('data-uid');
+      const kind = btn.getAttribute('data-kind');
+      const isOn = btn.classList.contains('on');
+      const next = !isOn;
+      btn.disabled = true;
+      try {
+        const body = { origin, uid };
+        if (kind === 'live') body.live = next ? 1 : 0;
+        else body.dynamic = next ? 1 : 0;
+        const r = await apiPost('subs-set-notify', body);
+        if (r && r.success === false) throw new Error(r.message || '保存失败');
+        btn.classList.toggle('on', next);
+        btn.classList.toggle('off', !next);
+        toast((kind === 'live' ? '直播通知' : '动态通知') + (next ? ' 已开启' : ' 已关闭'), 'ok');
+      } catch (e) {
+        toast('保存失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // 删除：二次确认（iframe 里 confirm 可能被拦）
+  box.querySelectorAll('.subs-del').forEach((btn) => {
+    let armed = false;
+    let timer = null;
+    const reset = () => {
+      armed = false;
+      btn.textContent = '删除';
+      btn.classList.remove('armed');
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+    btn.addEventListener('click', async () => {
+      if (!armed) {
+        armed = true;
+        btn.textContent = '确认删除';
+        btn.classList.add('armed');
+        timer = setTimeout(reset, 4000);
+        return;
+      }
+      if (timer) { clearTimeout(timer); timer = null; }
+      const origin = btn.getAttribute('data-origin');
+      const uid = btn.getAttribute('data-uid');
+      btn.disabled = true;
+      btn.textContent = '删除中…';
+      try {
+        const r = await apiPost('subs-remove', { origin, uid });
+        if (r && r.success === false) throw new Error(r.message || '删除失败');
+        toast('已删除订阅', 'ok');
+        await loadSubs();
+      } catch (e) {
+        toast('删除失败：' + e.message, 'err');
+        btn.disabled = false;
+        reset();
+      }
+    });
+  });
+}
+
+// 群下拉框：列出机器人见过的所有 QQ 群（不只是已订阅的）
+async function loadGroupOptions() {
+  const sel = document.getElementById('subs-group');
+  if (!sel) return;
+  const prev = sel.value;
+  let list = [];
   try {
-    await navigator.clipboard.writeText(ids.join('\n'));
-    toast('已复制 ' + ids.length + ' 个群号', 'ok');
-  } catch {
-    toast('复制失败', 'err');
+    const r = await apiGet('groups-list');
+    if (r && r.success !== false) list = r.groups || [];
+  } catch (_) {}
+  if (!list.length) {
+    sel.innerHTML = '<option value="">（还没有群记录）</option>';
+    return;
+  }
+  const opts = list.map((g) => {
+    const oid = g.openid || g.group || '';
+    const nm = g.name ? esc(g.name) : ('群 ' + esc(String(oid).slice(-8)));
+    return `<option value="${esc(g.origin)}">${nm}</option>`;
+  }).join('');
+  sel.innerHTML = opts;
+  if (prev && list.some((g) => g.origin === prev)) sel.value = prev;
+
+  // 转发页的下拉框同步填充
+  const sel2 = document.getElementById('relay-group');
+  if (sel2) {
+    const prev2 = sel2.value;
+    sel2.innerHTML = opts;
+    if (prev2 && list.some((g) => g.origin === prev2)) sel2.value = prev2;
+  }
+}
+
+async function loadSubs() {
+  try {
+    const r = await apiGet('subs-list');
+    if (!r || r.success === false) throw new Error((r && r.message) || '读取失败');
+    subsCurrent = r;
+    $('#subs-meta').textContent = `共 ${r.total || 0} 条订阅`;
+    await loadGroupOptions();
+    renderSubs();
+  } catch (e) {
+    $('#subs-list').innerHTML = `
+      <div class="empty">
+        <b>读取失败</b>
+        ${esc(e.message)}
+      </div>`;
+  }
+}
+
+onSafe('#subs-refresh', 'click', async () => {
+  $('#subs-refresh').disabled = true;
+  await loadSubs();
+  $('#subs-refresh').disabled = false;
+  toast('已刷新', 'ok');
+});
+
+// ══ 添加监听转发 ══
+const relayAddBtn = document.getElementById('relay-add-btn');
+if (relayAddBtn) {
+  relayAddBtn.addEventListener('click', async () => {
+    const sel = document.getElementById('relay-group');
+    const target = String(document.getElementById('relay-target').value || '').trim();
+    const group = sel && sel.value ? sel.value : '';
+    if (!group) return toast('请先选择一个群', 'err');
+    if (!target) return toast('请填主播 UID 或房间号', 'err');
+
+    relayAddBtn.disabled = true;
+    try {
+      const r = await apiPost('relay-add', { group, target });
+      if (r && r.success === false) throw new Error(r.message || '添加失败');
+      toast(r.message || '已添加转发', 'ok');
+      document.getElementById('relay-target').value = '';
+      await load();
+    } catch (e) {
+      toast('添加失败：' + e.message, 'err');
+    } finally {
+      relayAddBtn.disabled = false;
+    }
+  });
+}
+
+onSafe('#subs-add', 'click', async () => {
+  const target = String($('#subs-target').value || '').trim();
+  if (!target) return toast('请填主播 UID 或房间号', 'err');
+
+  // 群 origin：直接用下拉框选中的群（不依赖已有订阅）
+  const sel = document.getElementById('subs-group');
+  const fullOrigin = sel && sel.value ? sel.value : '';
+  if (!fullOrigin) {
+    return toast('请先在左侧下拉框选择一个群', 'err');
+  }
+
+  $('#subs-add').disabled = true;
+  try {
+    const r = await apiPost('subs-add', { origin: fullOrigin, target, atAll: false });
+    if (r && r.success === false) throw new Error(r.message || '添加失败');
+    toast(r.message || '已订阅', 'ok');
+    $('#subs-target').value = '';
+    await loadSubs();
+  } catch (e) {
+    toast('添加失败：' + e.message, 'err');
+  } finally {
+    $('#subs-add').disabled = false;
   }
 });
 
+
+(function () {
+  var tabs = document.getElementById('tabs');
+  var panes = {
+    relay: document.getElementById('pane-relay'),
+    subs: document.getElementById('pane-subs')
+  };
+  tabs.addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-pane]');
+    if (!btn) return;
+    var key = btn.dataset.pane;
+    var btns = tabs.querySelectorAll('button');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('on', btns[i] === btn);
+    }
+    for (var k in panes) {
+      if (panes[k]) panes[k].classList.toggle('on', k === key);
+    }
+    try { localStorage.setItem('xixi.plugin.tab', key); } catch (_) {}
+  });
+  try {
+    var last = localStorage.getItem('xixi.plugin.tab');
+    if (last === 'subs') {
+      var b = tabs.querySelector('button[data-pane="subs"]');
+      if (b) b.click();
+    }
+  } catch (_) {}
+})();
+
+// ══════════════════════════════════════════════════
+//  页面初始化（所有函数都在同一作用域，顺序无关）
+// ══════════════════════════════════════════════════
+// 不等 bridge：apiGet/apiPost 内部自己处理（直连优先，bridge 兜底）
 load();
+loadGroupOptions();
+loadSubs();
+
 </script>
 </body>
 </html>
