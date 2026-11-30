@@ -35,7 +35,12 @@ try:
 except ImportError:
     aiohttp = None  # type: ignore[assignment]
 
-from astrbot.api import logger
+try:
+    from astrbot.api import logger
+except ImportError:
+    import logging
+
+    logger = logging.getLogger("astrbot.bili_live_info")
 
 # 图表显示最近多少天（柱形图数量）
 DAILY_DAYS = 7
@@ -208,6 +213,27 @@ class XixiClient:
             "online": online,
         }
         return out
+
+    async def get_dynamics(self, uid: int, limit: int = 5) -> list[dict]:
+        """拉某个 UP 主的最新动态（走汐汐工具箱的 /bililive/api/dynamics）。
+
+        为什么不直接调 B 站：动态接口有风控（-352），必须带登录 Cookie，
+        而登录态在汐汐那边（bilibili-auth.json），插件拿不到。
+
+        Returns:
+            [{id,type,author,pubTime,text,title,cover,url,bvid,duration}, ...]
+            失败返回 []
+        """
+        d = await self._get("dynamics?uid=%d&limit=%d" % (int(uid), int(limit)))
+        if not isinstance(d, dict):
+            return []
+        if not d.get("ok"):
+            msg = str(d.get("error") or "")
+            if msg:
+                logger.debug(f"[bili_live] 动态 {uid}: {msg}")
+            return []
+        items = d.get("items")
+        return items if isinstance(items, list) else []
 
     async def get_rooms(self) -> list[dict]:
         """已配置的房间列表（统一结构，同时带扁平字段和 anchor 嵌套）。
@@ -479,7 +505,11 @@ class XixiClient:
         return j if isinstance(j, dict) and j.get("ok") else None
 
     async def get_room_info(self, room_id: int) -> dict | None:
-        """B 站官方房间信息（含 uid / 标题 / 开播状态）。"""
+        """B 站官方房间信息（含 uid / 标题 / 开播状态）。
+
+        返回的是 B 站原始 data 结构，主要字段：
+            uid / room_id / uname / title / live_status / keyframe / cover_from_user
+        """
         if aiohttp is None:
             return None
         url = f"https://api.live.bilibili.com/room/v1/Room/get_info?room_id={int(room_id)}"
@@ -505,6 +535,117 @@ class XixiClient:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[bili_live] 房间信息 {room_id} 失败: {exc}")
             return None
+
+    async def get_room_by_uid(self, uid: int) -> dict | None:
+        """按主播 UID 查直播间信息。
+
+        ⚠️ 必须用 getRoomInfoOld?mid= 这个接口：
+           get_status_info_by_uids 对任意数字都可能返回数据，
+           拿它判断「UID 是否存在」会误命中无关用户。
+
+        注意 getRoomInfoOld **不返回主播昵称**，用 get_status_info_by_uids 补
+        （此时 UID 已经过 getRoomInfoOld 验证，补昵称是安全的）。
+
+        Returns:
+            统一结构 {"uid","room_id","uname","title","live_status"}；失败 None
+        """
+        if aiohttp is None:
+            return None
+        uid = int(uid)
+        url = f"https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld?mid={uid}"
+        try:
+            tmo = aiohttp.ClientTimeout(total=self.timeout)
+            async with aiohttp.ClientSession(timeout=tmo) as sess:
+                async with sess.get(
+                    url,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+                        ),
+                        "Referer": "https://live.bilibili.com/",
+                    },
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    j = await resp.json(content_type=None)
+            if (j or {}).get("code") != 0:
+                return None
+            d = j.get("data") or {}
+            rid = int(d.get("roomid") or 0)
+            if not rid:
+                # 该 UID 没有开通直播间
+                return None
+
+            # 补昵称（getRoomInfoOld 不返回）
+            uname = ""
+            try:
+                uname = await self.get_uname_by_uid(uid)
+            except Exception:  # noqa: BLE001
+                pass
+
+            return {
+                "uid": str(uid),
+                "room_id": rid,
+                "uname": uname,
+                "title": str(d.get("title") or ""),
+                "live_status": int(d.get("liveStatus") or 0),
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[bili_live] UID {uid} 查房间失败: {exc}")
+            return None
+
+    async def get_master_brief_by_uid(self, uid: int) -> dict:
+        """查主播的昵称 + 头像（一次请求拿两个字段）。
+
+        用 get_status_info_by_uids，它同时返回 uname 和 face。
+        调用前提：UID 已经过 getRoomInfoOld 校验是真实主播。
+
+        Returns:
+            {"uname": "...", "face": "https://..."}；失败返回 {}
+        """
+        if aiohttp is None:
+            return {}
+        try:
+            tmo = aiohttp.ClientTimeout(total=min(self.timeout, 10))
+            async with aiohttp.ClientSession(timeout=tmo) as sess:
+                async with sess.post(
+                    "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids",
+                    json={"uids": [int(uid)]},
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+                        ),
+                        "Referer": "https://live.bilibili.com/",
+                    },
+                ) as resp:
+                    if resp.status != 200:
+                        return {}
+                    j = await resp.json(content_type=None)
+            if (j or {}).get("code") != 0:
+                return {}
+            d = (j.get("data") or {}).get(str(uid)) or {}
+            return {
+                "uname": str(d.get("uname") or ""),
+                "face": str(d.get("face") or ""),
+            }
+        except Exception:  # noqa: BLE001
+            return {}
+
+    async def get_face_by_uid(self, uid: int) -> str:
+        """只查主播头像（订阅列表展示用）。"""
+        d = await self.get_master_brief_by_uid(uid)
+        return str(d.get("face") or "")
+
+    async def get_uname_by_uid(self, uid: int) -> str:
+        """只查主播昵称（get_info / getRoomInfoOld 都不给，只能走这个接口）。
+
+        调用前提：UID 已经过 getRoomInfoOld 校验是真实主播，
+        所以这里不怕「任意数字都能查到东西」的坑。
+        """
+        d = await self.get_master_brief_by_uid(uid)
+        return str(d.get("uname") or "")
 
     async def _db_get(self, path: str, **params) -> dict | None:
         """通用的 db-api 请求（8801）。"""
@@ -592,6 +733,41 @@ class XixiClient:
         """
         j = await self._db_get("/gifts", room=int(room_id), days=int(days), top=int(top))
         return (j or {}).get("list") or []
+
+    async def get_db_blindbox(
+        self, room_id: int, days: int = 7, uid: int = 0, limit: int = 200
+    ) -> dict:
+        """盲盒记录（近 N 天）。
+
+        Args:
+            room_id: 房间号
+            days:    最近多少天（默认 7）
+            uid:     只看某个用户（0 = 全部）
+            limit:   最多返回多少条
+
+        Returns:
+            {
+              "list": [{"ts","uid","uname","face","boxName","giftName",
+                        "num","cost","value","profit"}, ...]  时间倒序
+              "summary": {"count","cost","value","profit",
+                          "users": [{"uid","uname","count","cost","value","profit"}, ...]}
+            }
+            失败时返回空结构。
+        """
+        params = {"room": int(room_id), "days": int(days), "limit": int(limit)}
+        if uid:
+            params["uid"] = int(uid)
+        j = await self._db_get("/blindbox", **params)
+        if not j:
+            return {
+                "list": [],
+                "summary": {"count": 0, "cost": 0.0, "value": 0.0, "profit": 0.0, "users": []},
+            }
+        return {
+            "list": j.get("list") or [],
+            "summary": j.get("summary")
+            or {"count": 0, "cost": 0.0, "value": 0.0, "profit": 0.0, "users": []},
+        }
 
     async def get_db_danmaku_rank(self, room_id: int, days: int = 5, top: int = 20) -> list[dict]:
         """从 SQLite 拿弹幕排行。"""

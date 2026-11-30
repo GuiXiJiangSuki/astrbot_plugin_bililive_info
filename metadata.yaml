@@ -1,18 +1,76 @@
+# ⚠️ 请勿删除本文件，AstrBot 依赖它识别插件信息
+#
+# 字段说明（对照 AstrBot 官方规范）：
+#   name                插件名，必须与目录名一致
+#   display_name        WebUI 展示名
+#   author              作者
+#   author_url          作者主页（可选）
+#   desc                插件简介（注意：字段名是 desc，不是 description）
+#   short_desc          插件市场卡片短描述（缺省时回退显示 desc）
+#   help                帮助文本，插件详情页显示
+#   version             版本号
+#   repo                仓库地址
+#   category            分类
+#   tags                标签，用于插件市场筛选
+#   support_platforms   支持的平台适配器（必须用 ADAPTER_NAME_2_TYPE 的 key）
+#   astrbot_version     AstrBot 版本范围（PEP 440 格式，不加 v 前缀）
+#   pages               插件可视化页面，与 pages/ 下的目录名对应
+
 name: astrbot_plugin_bililive_info
 display_name: 哔哩哔哩查直播 · 直播信息
 author: "GuiXiJiang"
-description: "【测试版】查询 B 站直播间数据并渲染成图片看板，支持礼物/SC/盲盒/上舰实时转发到群。数据来自汐汐工具箱，需配合汐汐工具箱使用。"
+author_url: "https://github.com/GuiXiJiangSuki"
+desc: "【测试版】查询 B 站直播间数据并渲染成图片看板，支持礼物/SC/盲盒/上舰/弹幕实时转发到群，以及主播开播下播通知、B站动态推送。数据来自汐汐工具箱，需配合汐汐工具箱使用。"
+short_desc: "B站直播间数据看板 + 直播事件转发 + 开播/动态订阅推送"
+help: |
+  基于汐汐工具箱数据的 B 站直播助手，提供三类能力：
+
+  一、数据看板（需配合汐汐工具箱）
+    /查直播 <房间号>      查询直播间实时数据，渲染成图片看板
+    /查盲盒 <房间号>      查看盲盒统计
+    /查成分 <UID|房间号>  查看观众成分分析
+    /添加监听 <房间号>    让汐汐开始采集该直播间数据
+    /监听列表             查看当前采集中的直播间
+
+  二、直播事件转发（礼物 / SC / 盲盒 / 上舰 / 弹幕）
+    /添加监听转发 <房间号>   把这个直播间的事件转发到本群
+    /撤销监听转发 <房间号>   取消转发
+
+    WebUI 内可按类型单独开关：弹幕 / 礼物 / SC / 盲盒 / 航海
+    弹幕量大，默认关闭，可在插件配置里设置「弹幕转发概率」和「最小间隔」
+
+  三、B站订阅（开播/下播通知 + 动态推送）
+    /B站订阅 <UID|房间号>    订阅主播，开播/下播/发动态时推送到本群
+    /取消订阅 <UID|房间号>   取消订阅
+    /订阅列表               查看本群订阅
+
+    WebUI 内可给每个主播单独开关「直播通知」「动态通知」
+
+  插件页面：在插件详情页点击「监听转发」进入管理面板，
+  可查看转发规则、调整事件类型开关、管理订阅列表。
+
+  插件配置：支持自定义开播/下播/动态推送的文案模板，
+  可开关动态截图（开启时推送 B 站官方样式截图 + 文字）。
+version: 0.0.1
+repo: "https://github.com/GuiXiJiangSuki/xixi-toolbox-release"
+category: 娱乐
 tags:
   - bilibili
+  - B站
   - 直播
   - 数据看板
   - 直播转发
+  - 订阅推送
+  - 弹幕
+  - 动态推送
+  - 汐汐工具箱
   - 测试版
   - Python
-category: 娱乐
-version: 0.0.1
-repo: "https://github.com/GuiXiJiangSuki/xixi-toolbox-release"
 support_platforms:
   - aiocqhttp
   - qq_official
   - qq_official_webhook
+astrbot_version: ">=4.13,<5"
+pages:
+  - name: 监听转发
+    title: 监听转发

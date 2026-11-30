@@ -1,15 +1,21 @@
 {
+  "xl_notify_enabled": {
+    "description": "启用开播/下播通知",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后定时检查 /B站订阅 的订阅列表，主播开播或下播时推送到对应会话"
+  },
   "xl_xixi_url": {
     "description": "汐汐工具箱地址",
     "type": "string",
     "default": "http://127.0.0.1:8800",
-    "hint": "汐汐工具箱主界面地址（不带结尾斜杠）。插件用它的 /bililive/api/ 接口做实时操作（送礼、发弹幕等）"
+    "hint": "汐汐工具箱主界面地址（不带结尾斜杠）。插件用它的 /bililive/api/ 接口做实时操作"
   },
   "xl_db_api_url": {
     "description": "历史数据查询地址（推荐填）",
     "type": "string",
     "default": "http://127.0.0.1:8801",
-    "hint": "汐汐内置的历史数据库查询接口。填了能拿到完整统计（弹幕不截断、营收精确、大航海实付金额、开播时长）。这个服务跟主程序同一个进程，主程序活着它就在"
+    "hint": "汐汐内置的历史数据库查询接口。填了能拿到完整统计（弹幕不截断、营收精确、大航海实付金额、开播时长）"
   },
   "xl_show_avatar": {
     "description": "看板显示主播头像",
@@ -22,5 +28,95 @@
     "type": "bool",
     "default": true,
     "hint": "开启后插件会连汐汐的转发通道，收到 礼物/醒目留言/盲盒/上舰 事件时按群规则推送。关掉则 /添加监听转发 不可用"
+  },
+  "xl_relay_prefix": {
+    "description": "转发消息加主播名前缀",
+    "type": "bool",
+    "default": true,
+    "hint": "同一个群转发多个主播时，加【主播名】前缀方便区分"
+  },
+  "xl_relay_gift_min": {
+    "description": "礼物转发最低金额（元）",
+    "type": "float",
+    "default": 0,
+    "hint": "0 = 不限。设置后只转发价值 ≥ 该金额的礼物，避免小额礼物刷屏"
+  },
+  "xl_relay_danmaku_rate": {
+    "description": "弹幕转发概率（%）",
+    "type": "int",
+    "default": 10,
+    "hint": "热门直播间弹幕每分钟上百条，全转发必然刷屏。这里设置保留概率：10 = 随机保留 10% 的弹幕，其余丢弃。0 = 不转发弹幕，100 = 全部转发（配合下方节流间隔使用）。默认 10"
+  },
+  "xl_relay_danmaku_interval": {
+    "description": "弹幕转发最小间隔（秒）",
+    "type": "int",
+    "default": 3,
+    "hint": "同一个群 + 同一个直播间，两次弹幕转发至少间隔这么多秒。即使概率抽中了，间隔不够也会跳过。默认 3 秒"
+  },
+  "xl_notify_interval": {
+    "description": "开播检测间隔（秒）",
+    "type": "int",
+    "default": 60,
+    "hint": "每多少秒检查一次主播是否开播/下播，最小 20 秒"
+  },
+  "xl_dynamic_interval": {
+    "description": "动态推送间隔（秒）",
+    "type": "int",
+    "default": 30,
+    "hint": "每隔多少秒拉一次订阅主播的最新动态，发现新的就推送到群里。最小 15 秒"
+  },
+  "xl_notify_cover": {
+    "description": "推送直播间封面图",
+    "type": "bool",
+    "default": true,
+    "hint": "开启：开播/下播通知会带一张直播间封面图（图文同一条消息）。关闭：只发文字模板，省流量"
+  },
+  "xl_notify_live_tmpl": {
+    "description": "开播通知文案模板",
+    "type": "text",
+    "default": " {uname}开播啦！\n直播分区：{area}\n直播标题：{title}\n🔗 直播间：{url}",
+    "hint": "可用变量：{uname} 主播名 / {uid} 主播ID / {area} 直播分区 / {title} 直播标题 / {url} 直播间链接 / {room_id} 房间号。留空则用默认文案。封面图会自动放在文字上方"
+  },
+  "xl_notify_end_tmpl": {
+    "description": "下播通知文案模板",
+    "type": "text",
+    "default": "{uname} 下播了\n⏱ 直播时长：{duration}",
+    "hint": "可用变量：{uname} 主播名 / {uid} 主播ID / {duration} 直播时长 / {url} 直播间链接 / {room_id} 房间号。留空则用默认文案"
+  },
+  "xl_dyn_tmpl_av": {
+    "description": "动态推送 · 视频投稿文案",
+    "type": "text",
+    "default": "{uname}投稿了新视频\n{title}\n时长：{duration}\n{url}",
+    "hint": "可用变量：{uname} 主播名 / {uid} 主播ID / {title} 视频标题 / {duration} 时长 / {url} 视频链接 / {bvid} BV号 / {publish_time} 发布时间 / {text} 正文"
+  },
+  "xl_dyn_tmpl_draw": {
+    "description": "动态推送 · 图文动态文案",
+    "type": "text",
+    "default": "{uname}发布了新动态\n{text}\n{url}",
+    "hint": "可用变量：{uname} / {uid} / {text} 正文 / {url} 动态链接 / {publish_time} 发布时间 / {title} 标题"
+  },
+  "xl_dyn_tmpl_forward": {
+    "description": "动态推送 · 转发动态文案",
+    "type": "text",
+    "default": "{uname}转发了动态\n{url}",
+    "hint": "可用变量：{uname} / {uid} / {text} 转发内容+原动态 / {url} 动态链接 / {orig_author} 原作者 / {orig_text} 原动态正文 / {publish_time} 发布时间"
+  },
+  "xl_dyn_tmpl_other": {
+    "description": "动态推送 · 其它类型文案",
+    "type": "text",
+    "default": "{uname}发布了新动态\n{text}\n {url}",
+    "hint": "专栏、直播预约等其它类型的兜底文案。变量同上"
+  },
+  "xl_dyn_screenshot": {
+    "description": "动态推送 · 发送截图",
+    "type": "bool",
+    "default": true,
+    "hint": "开启：推送「动态截图 + 文字」（截图是 B 站官方页面样式，最还原）。关闭：只发文字，推送更快、不占流量"
+  },
+  "xl_dyn_tmpl_append_url": {
+    "description": "动态推送 · 自动补链接",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，如果模板里没写 {url}，会在末尾自动补上动态/视频链接。关掉则完全按模板输出"
   }
 }

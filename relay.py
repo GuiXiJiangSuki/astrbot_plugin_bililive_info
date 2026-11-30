@@ -52,6 +52,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import time
 from typing import Any
 
@@ -65,6 +66,7 @@ except ImportError:  # pragma: no cover
 
 # ── 事件类型 → 显示标签 ──────────────────────────────────
 KIND_LABEL = {
+    "danmaku": "弹幕",
     "gift": "礼物",
     "sc": "醒目留言",
     "blindbox": "盲盒",
@@ -73,6 +75,23 @@ KIND_LABEL = {
 
 # 只处理这四类
 RELAY_KINDS = set(KIND_LABEL.keys())
+
+# ── 弹幕节流 ──
+# 热门直播间弹幕每分钟上百条，整条转发必然刷屏 + 被 QQ 限流。
+# 做法：同一个群 + 同一个房间，两轮弹幕至少间隔 N 秒；
+#       间隔内的弹幕直接丢弃（不排队，避免越积越多）。
+DANMAKU_MIN_INTERVAL = 3.0
+
+# ── 每类事件的默认开关（规则里缺字段时用）──
+# True = 默认转发，False = 默认不转发
+# 弹幕默认关：刷屏太厉害，需要用户主动开
+DEFAULT_KINDS = {
+    "gift": True,
+    "sc": True,
+    "blindbox": True,
+    "guard": True,
+    "danmaku": False,
+}
 
 
 def _fmt_money(v: Any) -> str:
@@ -107,6 +126,12 @@ def format_event(ev: dict) -> str | None:
     uname = str(_pick(ev, "uname") or "匿名")
     uid = ev.get("uid") or 0
     who = f"{uname}({uid})" if uid else uname
+
+    if kind == "danmaku":
+        _t = str(_pick(ev, "text", "message", default="")).strip()
+        if not _t:
+            return None
+        return f"[弹幕] {who}: {_t}"
 
     if kind == "gift":
         """
@@ -196,6 +221,8 @@ class RelayForwarder:
         log=None,
         show_prefix: bool = True,
         gift_min_yuan: float = 0.0,
+        danmaku_rate: int = 10,
+        danmaku_interval: float = 3.0,
     ) -> None:
         self.xixi_url = xixi_url.rstrip("/")
         self.state_file = state_file
@@ -205,12 +232,24 @@ class RelayForwarder:
         self.show_prefix = bool(show_prefix)
         # 礼物最低转发金额（元），0 = 不限制
         self.gift_min_yuan = float(gift_min_yuan or 0)
+        # 弹幕保留概率（0-100）：10 = 随机保留 10%，0 = 不转发
+        try:
+            self.danmaku_rate = max(0, min(100, int(danmaku_rate)))
+        except (TypeError, ValueError):
+            self.danmaku_rate = 10
+        # 弹幕转发最小间隔（秒）：同群同房间
+        try:
+            self.danmaku_interval = max(0.0, float(danmaku_interval))
+        except (TypeError, ValueError):
+            self.danmaku_interval = 3.0
 
         self._task: asyncio.Task | None = None
         self._ws = None
         self._running = False
         # 房间号 → 最近一次事件时间（避免重复转发同一条）
         self._last_seen: dict[str, float] = {}
+        # 弹幕节流：{(gid, roomId): 上次转发时间}
+        self._last_danmaku: dict[tuple[str, int], float] = {}
 
         self.state = self._load()
 
@@ -241,7 +280,14 @@ class RelayForwarder:
     def _key(group_id: str, room_id: int) -> str:
         return f"{group_id}:{int(room_id)}"
 
-    def add_rule(self, group_id: str, room_id: int, alias: str = "", min_price: float = 0.0) -> bool:
+    def add_rule(
+        self,
+        group_id: str,
+        room_id: int,
+        alias: str = "",
+        min_price: float = 0.0,
+        kinds: dict | None = None,
+    ) -> bool:
         """添加转发规则。已存在返回 False。
 
         min_price：这条规则单独的最低礼物金额（元），0 = 用全局配置。
@@ -255,10 +301,50 @@ class RelayForwarder:
             "roomId": int(room_id),
             "alias": alias or "",
             "minPrice": float(min_price or 0),
+            # 5 类事件开关（缺字段 = 用默认）
+            **({k: (1 if v else 0) for k, v in (kinds or {}).items()} if kinds else {}),
             "addedAt": int(time.time() * 1000),   # 毫秒（前端直接 new Date 用）
         }
         self._save()
         return True
+
+    # ── 每类事件开关 ──
+
+    def rule_kinds(self, group_id: str, room_id: int) -> dict:
+        """取这条规则的 5 类事件开关（缺字段用默认值）。"""
+        key = self._key(group_id, room_id)
+        r = (self.state.get("relay") or {}).get(key) or {}
+        out = {}
+        for k, default_on in DEFAULT_KINDS.items():
+            v = r.get(k)
+            out[k] = bool(default_on) if v is None else bool(int(v or 0))
+        return out
+
+    def set_rule_kind(
+        self,
+        group_id: str,
+        room_id: int,
+        kind: str,
+        enabled: bool,
+    ) -> bool:
+        """改某一类事件的开关。返回 False 表示规则不存在或类型非法。"""
+        if kind not in RELAY_KINDS:
+            return False
+        key = self._key(group_id, room_id)
+        rules = self.state.get("relay") or {}
+        r = rules.get(key)
+        if not isinstance(r, dict):
+            return False
+        r[kind] = 1 if enabled else 0
+        self._save()
+        return True
+
+    def kind_enabled(self, rule: dict, kind: str) -> bool:
+        """判断某条规则是否转发这类事件（给转发主流程用）。"""
+        v = (rule or {}).get(kind)
+        if v is None:
+            return bool(DEFAULT_KINDS.get(kind, True))
+        return bool(int(v or 0))
 
     def set_rule_min_price(self, group_id: str, room_id: int, min_price: float) -> bool:
         """修改某条规则的最低礼物金额。"""
@@ -469,6 +555,33 @@ class RelayForwarder:
             eff_min = rule_min if rule_min > 0 else self.gift_min_yuan
             if kind == "gift" and eff_min > 0 and gift_price < eff_min:
                 continue   # 这条规则不满足门槛，跳过
+            # 这类事件被这条规则关掉了 → 跳过
+            if not self.kind_enabled(r, kind):
+                continue
+
+            # ── 弹幕过滤：概率丢弃 + 时间间隔 ──
+            if kind == "danmaku":
+                rate = getattr(self, "danmaku_rate", 10)
+                ivl = getattr(self, "danmaku_interval", 3.0)
+                # 概率 0 = 完全不转发
+                if rate <= 0:
+                    continue
+                # 概率 < 100 时随机丢弃
+                if rate < 100 and random.random() * 100 >= rate:
+                    continue
+                # 时间间隔（同群同房间）
+                dk = (str(r.get("group") or ""), room_id)
+                last = self._last_danmaku.get(dk, 0)
+                if ivl > 0 and time.time() - last < ivl:
+                    continue
+                self._last_danmaku[dk] = time.time()
+                # 控制字典大小
+                if len(self._last_danmaku) > 200:
+                    cutoff = time.time() - 60
+                    self._last_danmaku = {
+                        k: v for k, v in self._last_danmaku.items() if v > cutoff
+                    }
+
             targets.append(r)
 
         if not targets:
@@ -477,7 +590,7 @@ class RelayForwarder:
         self.log(f"[转发] 房间 {room_id} {kind} → {len(targets)} 个群: {text[:50]}")
 
         # 带上房间备注，多房间转发到同一个群时能区分
-        alias = str((targets[0].get("alias") or "")).strip()
+        alias = str(targets[0].get("alias") or "").strip()
         prefix = f"【{alias}】" if (self.show_prefix and alias) else ""
         line = prefix + text
 

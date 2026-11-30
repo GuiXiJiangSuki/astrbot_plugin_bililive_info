@@ -28,7 +28,12 @@ try:
 except ImportError:
     from xixi_client import LiveSnapshot  # type: ignore
 
-from astrbot.api import logger
+try:
+    from astrbot.api import logger
+except ImportError:
+    import logging
+
+    logger = logging.getLogger("astrbot.bili_live_info")
 
 
 # 柱形图显示最近多少天
@@ -400,23 +405,10 @@ def render_live_board(
     # 单柱图用的日期标签（取最近一天，形如 "11-19"）
     single_lbl = _latest_md(snap)
 
-    # 时长：最近几场对比（有场次记录就多柱，否则单柱）
+    # 时长：近 7 天（没直播的日子补 0，X 轴保持连续）
     dur_bars = _duration_bars(snap)
-    _dur_text = _session_duration_text(
-        snap.live_start_ts,
-        snap.live_end_ts if not snap.is_live_now else 0,
-    ) or "0分"
-    if dur_bars:
-        _col_block("时长", 0, dur_bars, x_mid,
-                   value_fmt=lambda v: _hours_text(v))
-    else:
-        dur_hours = _duration_hours(snap)
-        _col_block(
-            "时长", 0,
-            [(date_lbl.split()[0][5:] if date_lbl else single_lbl, dur_hours, ORANGE)],
-            x_mid,
-            value_fmt=lambda _v, t=_dur_text: t,
-        )
+    _col_block("时长", 0, dur_bars, x_mid,
+               value_fmt=lambda v: _hours_text(v))
     _col_block(
         "弹幕条数", 1,
         _daily_bars(snap, ("danmaku",), ("弹幕",), (BLUE,)),
@@ -877,7 +869,8 @@ def _hours_text(hours: float) -> str:
     """小时数 → "8小时39分" 这种文本。"""
     total_min = int(round(float(hours or 0) * 60))
     if total_min <= 0:
-        return "0分"
+        # 没直播的日子显示「0小时」，比「0分」更直观
+        return "0小时"
     h, m = divmod(total_min, 60)
     if h and m:
         return f"{h}小时{m}分"
@@ -913,17 +906,25 @@ def _blind_bars(snap: Any) -> list:
 
 
 def _duration_bars(snap: Any) -> list:
-    """最近几场的开播时长，做成多柱对比数据。
+    """最近 7 天的开播时长（没直播的日子补 0）。
 
     数据来自 live_log（含已结束和进行中的场次）。
-    只取最近 5 场，按时间正序（左→右由早到晚）。
+
+    ⚠️ 2026-11-28 修复：之前只把「有开播记录的日子」画出来，
+       所以只播了 3 天就只显示 3 根柱子，剩下 4 天是空白。
+       现在固定输出近 7 天，没播的补 0，柱子高度一致、X 轴连续，
+       一眼就能看出「哪几天没播」。
+
+    Returns:
+        [(mmdd, hours, color), ...]  长度固定为 CHART_DAYS（7）
     """
-    sessions = getattr(snap, "live_sessions", None) or []
-    if len(sessions) < 2:
-        return []
+    import datetime as _dt
     import time as _t
 
-    rows = []
+    # 1) 把场次聚合成「每天总时长」（同一天播两场要累加）
+    sessions = getattr(snap, "live_sessions", None) or []
+    hours_by_day: dict[str, float] = {}
+
     for it in sessions:
         if not isinstance(it, dict):
             continue
@@ -937,13 +938,21 @@ def _duration_bars(snap: Any) -> list:
         hours = max(0.0, (end - start) / 3600000.0)
         if hours <= 0:
             continue
-        import datetime as _dt
         mmdd = _dt.datetime.fromtimestamp(start / 1000).strftime("%m-%d")
-        rows.append((start, mmdd, round(hours, 3)))
-    if len(rows) < 2:
-        return []
-    rows.sort(key=lambda x: x[0])
-    return [(mmdd, h, ORANGE) for _s, mmdd, h in rows[-CHART_DAYS:]]
+        hours_by_day[mmdd] = hours_by_day.get(mmdd, 0.0) + hours
+
+    # 2) 生成近 CHART_DAYS 天的完整日期序列（含今天）
+    today = _dt.date.today()
+    days = [today - _dt.timedelta(days=i) for i in range(CHART_DAYS - 1, -1, -1)]
+
+    return [
+        (
+            d.strftime("%m-%d"),
+            round(hours_by_day.get(d.strftime("%m-%d"), 0.0), 3),
+            ORANGE,
+        )
+        for d in days
+    ]
 
 
 def _radar(d: Any, x: int, y: int, w: int, h: int,
@@ -1617,6 +1626,276 @@ def render_sub_list(
 
     now_s = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     d.text((x, fy), f"{now_s} · AstrBot x 鬼汐酱　·　数据来源：汐汐工具箱",
+           font=_font(P(9)), fill=GRAY)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+# ══════════════════════════════════════════════════════════
+#  盲盒记录图
+# ══════════════════════════════════════════════════════════
+
+def _bb_money(v: float) -> str:
+    """金额：正负号 + 两位小数，0 不显示符号。"""
+    try:
+        n = float(v or 0)
+    except (TypeError, ValueError):
+        return "0.00"
+    if abs(n) < 0.005:
+        return "0.00"
+    return f"{n:+.2f}"
+
+
+def _bb_time(ts) -> str:
+    """时间戳 → MM-DD HH:MM。"""
+    try:
+        n = int(ts or 0)
+        if n <= 0:
+            return "--"
+        if n > 1e11:
+            n = n // 1000
+        import datetime as _dt
+
+        return _dt.datetime.fromtimestamp(n).strftime("%m-%d %H:%M")
+    except (TypeError, ValueError, OSError):
+        return "--"
+
+
+def render_blindbox_board(
+    *,
+    title: str,
+    days: int,
+    summary: dict,
+    records: list | None = None,
+    detail_user: str = "",
+    width: int = 600,
+    scale: int = 2,
+) -> bytes:
+    """渲染盲盒查询结果图（明细表格）。
+
+    布局
+    ────
+      ┌────────────────────────────────────────────────────────┐
+      │ Asaki大人                                    [7 天]     │
+      │ 近 7 天盲盒记录 · 数据来源：汐汐工具箱                    │
+      ├────────────────────────────────────────────────────────┤
+      │  次数   花费    价值    盈亏                             │
+      │  9 次  71.00   80.90   +9.90                           │
+      ├────────────────────────────────────────────────────────┤
+      │ 时间        观众      盲盒      开出    花费  价值  盈亏  │
+      │ 11/28 20:18 飞羽Remex 心动盲盒  爱心抱枕 15.00 16.00 +1.00│
+      │ ...                                                    │
+      └────────────────────────────────────────────────────────┘
+
+    Args:
+        title:       主播名 / 房间号显示文本
+        days:        查询天数
+        summary:     {"count","cost","value","profit","users":[...]}
+        records:     盲盒明细列表（时间倒序）
+        detail_user: 非空时标题带上用户名
+        width:       逻辑宽度（会乘 scale）
+        scale:       DPR
+
+    Returns:
+        PNG bytes
+    """
+    S = scale
+
+    def P(v: float) -> int:
+        return int(round(v * S))
+
+    def tw(txt: str, f: Any) -> int:
+        """文字宽度（测不准时给个保守估值）。"""
+        try:
+            return int(d.textlength(txt, font=f))
+        except Exception:  # noqa: BLE001
+            return P(len(txt) * 10)
+
+    def ellipsis(txt: str, f: Any, max_w: int) -> str:
+        """按像素宽度截断，超出加省略号。"""
+        if tw(txt, f) <= max_w:
+            return txt
+        s = txt
+        while s and tw(s + "…", f) > max_w:
+            s = s[:-1]
+        return (s + "…") if s else "…"
+
+    records = records or []
+    cnt = int(summary.get("count") or 0)
+    cost = float(summary.get("cost") or 0)
+    value = float(summary.get("value") or 0)
+    profit = float(summary.get("profit") or 0)
+
+    # 明细最多显示多少条（再多就截断，避免图片过长）
+    MAX_ROWS = 30
+    shown = records[:MAX_ROWS]
+    more = max(0, len(records) - MAX_ROWS)
+
+    pad = 24
+    head_h = 78
+    card_h = 82
+    thead_h = 34
+    row_h = 34
+    foot_h = 46
+
+    H = head_h + card_h + 16 + thead_h
+    if shown:
+        H += row_h * len(shown)
+        if more:
+            H += row_h
+    H += foot_h
+
+    Wp, Hp = P(width), P(int(H))
+    img = Image.new("RGB", (Wp, Hp), BG)
+    d = ImageDraw.Draw(img, "RGBA")
+
+    x = P(pad)
+    w = P(width - pad * 2)
+    y = 0
+
+    # ══ 标题 ══
+    f_title = _font(P(20), bold=True)
+    f_sub = _font(P(11))
+    head_txt = f"开盒记录 · {detail_user}" if detail_user else title
+    d.text((x, P(24)), ellipsis(head_txt, f_title, w - P(90)),
+           font=f_title, fill=INK)
+    d.text((x, P(52)), f"近 {days} 天盲盒记录 · 数据来源：汐汐工具箱",
+           font=f_sub, fill=SUB)
+
+    # 右上角：天数徽章
+    badge_txt = f"{days} 天"
+    bw = tw(badge_txt, f_sub)
+    bx = x + w - bw - P(16)
+    d.rounded_rectangle(
+        [bx, P(26), x + w, P(50)],
+        radius=P(12), fill=(246, 246, 250), outline=LINE, width=P(1),
+    )
+    d.text((bx + P(8), P(31)), badge_txt, font=f_sub, fill=SUB)
+
+    y = head_h
+
+    # ══ 四宫格汇总 ══
+    d.rounded_rectangle(
+        [x, P(y), x + w, P(y + card_h - 12)],
+        radius=P(12), fill=(250, 250, 252), outline=LINE, width=P(1),
+    )
+
+    f_lbl = _font(P(11))
+    f_val = _font(P(19), bold=True)
+    f_val_sm = _font(P(16), bold=True)
+
+    col_w = w / 4
+    cells = [
+        ("次数", f"{cnt} 次", INK),
+        ("花费", f"¥{cost:.2f}", ORANGE),
+        ("价值", f"¥{value:.2f}", BLUE),
+        ("盈亏", _bb_money(profit),
+         GREEN if profit > 0 else (RED if profit < 0 else GRAY)),
+    ]
+    for i, (lbl, val, col) in enumerate(cells):
+        cx = x + int(col_w * i) + P(18)
+        d.text((cx, P(y + 16)), lbl, font=f_lbl, fill=SUB)
+        fv = f_val if i != 3 else f_val_sm
+        d.text((cx, P(y + 34)), val, font=fv, fill=col)
+        if i < 3:
+            lx = x + int(col_w * (i + 1))
+            d.line([(lx, P(y + 18)), (lx, P(y + card_h - 30))],
+                   fill=LINE, width=P(1))
+
+    y += card_h + 16
+
+    # ══ 明细表 ══
+    f_th = _font(P(11))
+    f_td = _font(P(11))
+    f_td_b = _font(P(11), bold=True)
+
+    # 列宽（**全部用逻辑坐标**，绘制时再 P() 转像素）
+    # ⚠️ 之前 col_x 是像素值却又直接加逻辑值、w_user 又除了一次 S，
+    #    单位混用 → 观众列宽算成负的，名字全被截成「卡纳…」。
+    #
+    # 布局（金额并进名字后面，用括号显示，省掉两列）：
+    #   时间 84 / 观众 110 / 盲盒（含花费）132 / 开出（含价值）132 / 盈亏 60
+    #   合计 518，可用 600-24*2 = 552，余 34 留给间距
+    L_TIME, L_USER = 84, 110
+    L_BOX, L_GIFT = 132, 132
+    TAIL_W = 60                      # 盈亏列固定宽
+
+    x_time = x
+    x_user = x + P(L_TIME)
+    x_box = x_user + P(L_USER)
+    x_gift = x_box + P(L_BOX)
+    x_profit = x + w - P(TAIL_W)
+
+    # 各列可用宽度（像素）
+    w_user = P(L_USER) - P(8)
+    w_box = P(L_BOX) - P(8)
+    w_gift = P(L_GIFT) - P(8)
+
+    # 表头背景
+    d.rounded_rectangle(
+        [x, P(y), x + w, P(y + thead_h - 4)],
+        radius=P(8), fill=(248, 248, 250),
+    )
+    d.text((x_time, P(y + 8)), "时间", font=f_th, fill=SUB)
+    d.text((x_user, P(y + 8)), "观众", font=f_th, fill=SUB)
+    d.text((x_box, P(y + 8)), "盲盒（花费）", font=f_th, fill=SUB)
+    d.text((x_gift, P(y + 8)), "开出（价值）", font=f_th, fill=SUB)
+    rx = x + w - tw("盈亏", f_th)
+    d.text((rx, P(y + 8)), "盈亏", font=f_th, fill=SUB)
+
+    y += thead_h
+
+    if not shown:
+        d.text((x + P(12), P(y + 8)), "这段时间没有盲盒记录", font=f_td, fill=SUB)
+        y += row_h
+    else:
+        for i, r in enumerate(shown):
+            t = _bb_time(r.get("ts"))
+            nm = str(r.get("uname") or "?")
+            box = str(r.get("boxName") or "盲盒")
+            gift = str(r.get("giftName") or "?")
+            c = float(r.get("cost") or 0)
+            v = float(r.get("value") or 0)
+            p = float(r.get("profit") or 0)
+
+            # 隔行浅底，方便横向读
+            if i % 2 == 1:
+                d.rectangle(
+                    [x, P(y - 2), x + w, P(y + row_h - 6)],
+                    fill=(252, 252, 254),
+                )
+
+            d.text((x_time, P(y + 6)), t, font=f_td, fill=SUB)
+            d.text((x_user, P(y + 6)),
+                   ellipsis(nm, f_td, w_user), font=f_td, fill=INK)
+            d.text((x_box, P(y + 6)),
+                   ellipsis(f"{box}（¥{c:.0f}）", f_td, w_box),
+                   font=f_td, fill=PURPLE)
+            d.text((x_gift, P(y + 6)),
+                   ellipsis(f"{gift}（¥{v:.0f}）", f_td, w_gift),
+                   font=f_td, fill=INK)
+
+            pcol = GREEN if p > 0 else (RED if p < 0 else GRAY)
+            ptxt = _bb_money(p)
+            d.text((x + w - tw(ptxt, f_td_b), P(y + 6)),
+                   ptxt, font=f_td_b, fill=pcol)
+
+            y += row_h
+
+        if more:
+            d.text((x + P(12), P(y + 6)),
+                   f"…… 还有 {more} 条未显示", font=f_td, fill=GRAY)
+            y += row_h
+
+    # ══ 页脚 ══
+    fy = H - 30
+    d.line([(x, P(fy - 6)), (x + w, P(fy - 6))], fill=LINE, width=P(1))
+    import datetime as _dt
+
+    now_s = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    d.text((x, P(fy)), f"{now_s} · AstrBot x 鬼汐酱　·　数据来源：汐汐工具箱",
            font=_font(P(9)), fill=GRAY)
 
     out = io.BytesIO()

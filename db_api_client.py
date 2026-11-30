@@ -39,7 +39,12 @@ try:
 except ImportError:
     aiohttp = None  # type: ignore[assignment]
 
-from astrbot.api import logger
+try:
+    from astrbot.api import logger
+except ImportError:
+    import logging
+
+    logger = logging.getLogger("astrbot.bili_live_info")
 
 
 class DbApiClient:
@@ -130,6 +135,25 @@ class DbApiClient:
         """礼物统计（按礼物名聚合）。"""
         j = await self._get("/gifts", room=int(room_id), days=int(days), top=int(top))
         return (j or {}).get("list") or []
+
+    async def get_blindbox(
+        self, room_id: int, days: int = 7, uid: int = 0, limit: int = 200
+    ) -> dict:
+        """盲盒记录（近 N 天）。
+
+        返回 { list: [...], summary: {count, cost, value, profit, users: [...]} }
+        失败时返回空结构（不抛异常，调用方直接判 count==0）。
+        """
+        params = {"room": int(room_id), "days": int(days), "limit": int(limit)}
+        if uid:
+            params["uid"] = int(uid)
+        j = await self._get("/blindbox", **params)
+        if not j:
+            return {"list": [], "summary": {"count": 0, "cost": 0, "value": 0, "profit": 0, "users": []}}
+        return {
+            "list": j.get("list") or [],
+            "summary": j.get("summary") or {"count": 0, "cost": 0, "value": 0, "profit": 0, "users": []},
+        }
 
     async def get_hourly(self, room_id: int, date: str) -> list[dict]:
         """按小时的热度分布。"""

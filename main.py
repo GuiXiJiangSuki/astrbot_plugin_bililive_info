@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import re
+import time
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
@@ -19,13 +21,43 @@ from astrbot.api.message_components import Image, Plain
 from astrbot.api.star import Context, Star
 
 try:
-    from .live_board import render_live_board, render_sub_list
-    from .relay import RelayForwarder, format_event
+    from .live_board import render_blindbox_board, render_live_board, render_sub_list
+    from .live_notify import LiveNotifier, LiveSubscriptionStore
+    from .dynamic_notify import DynamicNotifier, DynamicStore
+    from .relay import RelayForwarder
     from .xixi_client import LiveSnapshot, XixiClient
 except ImportError:
-    from live_board import render_live_board, render_sub_list  # type: ignore
-    from relay import RelayForwarder, format_event  # type: ignore
+    from live_board import (  # type: ignore
+        render_blindbox_board,
+        render_live_board,
+        render_sub_list,
+    )
+    from live_notify import LiveNotifier, LiveSubscriptionStore  # type: ignore
+    from dynamic_notify import DynamicNotifier, DynamicStore  # type: ignore
+    from relay import RelayForwarder  # type: ignore
     from xixi_client import LiveSnapshot, XixiClient  # type: ignore
+
+
+def _find_qq_platform_id(context) -> str:
+    """找出 qq_official 平台的实例 id。
+
+    AstrBot 允许多个平台实例，这里挑第一个 qq_official 的。
+    找不到就返回空串（调用方会走兜底逻辑）。
+    """
+    try:
+        insts = context.platform_manager.platform_insts or []
+    except Exception:  # noqa: BLE001
+        return ""
+    for p in insts:
+        try:
+            meta = p.meta()
+            pid = str(getattr(meta, "id", "") or "")
+            name = str(getattr(meta, "name", "") or "")
+            if "qq" in pid.lower() or "qq" in name.lower():
+                return pid
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
 
 
 class BiliLiveInfoPlugin(Star):
@@ -34,6 +66,12 @@ class BiliLiveInfoPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.astrbot_config = config
+        self._store: LiveSubscriptionStore | None = None
+        self._notifier: LiveNotifier | None = None
+        self._dstore: DynamicStore | None = None
+        self._dnotifier: DynamicNotifier | None = None
+        self.relay: RelayForwarder | None = None
+        self._data_dir: str = ""
 
     # ───────── 配置 ─────────
 
@@ -46,7 +84,7 @@ class BiliLiveInfoPlugin(Star):
 
     @property
     def xixi_url(self) -> str:
-        return str(self._cfg("xl_xixi_url", "http://127.0.0.1:8800")).strip()
+        return str(self._cfg("xl_xixi_url", "http://192.168.1.5:8800")).strip()
 
     @property
     def db_api_url(self) -> str:
@@ -55,427 +93,1169 @@ class BiliLiveInfoPlugin(Star):
         不填则只用汐汐的 HTTP 接口（弹幕会被截断在 20000 条）。
         填了能拿到完整数据。
         """
-        return str(self._cfg("xl_db_api_url", "http://127.0.0.1:8801")).strip()
-
-    # ── 转发行为的固定值（这些配置项已从配置页面移除，避免误调）──
-
-    @property
-    def relay_enabled(self) -> bool:
-        """是否启用监听转发（配置项 xl_relay_enabled）"""
-        return bool(self._cfg("xl_relay_enabled", True))
-
-    @property
-    def relay_prefix(self) -> bool:
-        """转发消息带「【主播名】」前缀（多房间同群时区分来源）"""
-        return True
-
-    @property
-    def relay_gift_min(self) -> float:
-        """
-        全局礼物金额门槛。
-        配置项已移除，固定 0（不限制）——
-        金额过滤改成「每条监听规则单独设置」（管理页面里的 ≥¥ 输入框）。
-        """
-        return 0.0
-
+        return str(self._cfg("xl_db_api_url", "http://192.168.1.5:8801")).strip()
 
     @property
     def show_avatar(self) -> bool:
         return bool(self._cfg("xl_show_avatar", True))
 
-    @property
-    def data_dir(self) -> str:
-        """
-        插件数据目录：<AstrBot>/data/plugin_data/astrbot_plugin_bililive_info/
-
-        规范要求持久化数据必须写这里（不能写插件源码目录），
-        否则插件升级/重装会丢数据，过审核也会被驳回。
-
-        兼容旧目录：
-            插件从 astrbot_plugin_bili_live_info 改名为
-            astrbot_plugin_bililive_info，老用户的数据还在旧目录里。
-            这里做一次「首次启动迁移」，把旧目录的内容搬过来，
-            迁移成功后旧目录改名加 .migrated 后缀（保留以便回滚）。
-        """
-        here = os.path.dirname(os.path.abspath(__file__))
-        # here = .../data/plugins/astrbot_plugin_bililive_info
-        data_root = os.path.dirname(os.path.dirname(here))   # → .../data
-
-        new_dir = os.path.join(data_root, "plugin_data", "astrbot_plugin_bililive_info")
-        old_dir = os.path.join(data_root, "plugin_data", "astrbot_plugin_bili_live_info")
-
-        try:
-            os.makedirs(new_dir, exist_ok=True)
-        except Exception:  # noqa: BLE001
-            pass
-
-        # 旧目录存在且新目录没数据 → 迁移
-        try:
-            if os.path.isdir(old_dir):
-                new_has_data = any(os.scandir(new_dir))
-                if not new_has_data:
-                    import shutil
-                    for item in os.listdir(old_dir):
-                        src = os.path.join(old_dir, item)
-                        dst = os.path.join(new_dir, item)
-                        if os.path.isdir(src):
-                            shutil.copytree(src, dst, dirs_exist_ok=True)
-                        else:
-                            shutil.copy2(src, dst)
-                    logger.info(f"[bili_live] 已从旧数据目录迁移: {old_dir}")
-                    # 改名标记，避免下次重复迁移（失败也不影响）
-                    try:
-                        os.rename(old_dir, old_dir + ".migrated")
-                    except Exception:  # noqa: BLE001
-                        pass
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] 旧数据迁移失败（不影响使用）: {exc}")
-
-        return new_dir
-
     async def initialize(self) -> None:
         logger.info(f"[bili_live] 已启动 · 汐汐={self.xixi_url}")
-        # 启动监听转发（连汐汐的 /bililive/api/relay，收四类事件推群）
-        self.relay = None
-        if not self.relay_enabled:
-            logger.info("[bili_live] 监听转发已关闭（配置 xl_relay_enabled = false）")
-            return
+
+        # 数据目录：订阅配置、转发规则都放这里
+        # ⚠️ 必须用 StarTools.get_data_dir()：
+        #    Star / Context 上都没有 get_data_dir()，
+        #    之前写 self.context.get_data_dir() 一直抛异常，
+        #    结果用了插件目录下的 data/，
+        #    而 AstrBot 标准的插件数据目录是 data/plugin_data/<插件名>/，
+        #    导致读不到用户已有的转发规则（表现为「0 条规则」）。
+        data_dir = ""
+        try:
+            from astrbot.core.star.star_tools import StarTools
+
+            data_dir = str(StarTools.get_data_dir("astrbot_plugin_bililive_info"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[bili_live] 取插件数据目录失败，退回插件目录: {e}")
+            data_dir = ""
+        if not data_dir:
+            data_dir = os.path.join(os.path.dirname(__file__), "data")
+        logger.info(f"[bili_live] 数据目录: {data_dir}")
+        self._data_dir = data_dir
+
+        # ── 监听转发（礼物/SC/盲盒/上舰 → 群）──
+        # RelayForwarder 维护一条到汐汐 /bililive/api/relay 的 WebSocket，
+        # 按「群 + 房间」规则把事件转成文字推到群里。
+        #
+        # ⚠️ 状态文件名必须是 state.json：
+        #    旧版本用的就是这个文件（AstrBot 的 plugin_data 目录下），
+        #    改成 relay_state.json 会把用户已有的转发规则全部丢掉。
         try:
             self.relay = RelayForwarder(
                 xixi_url=self.xixi_url,
-                state_file=os.path.join(self.data_dir, "state.json"),
+                state_file=os.path.join(data_dir, "state.json"),
                 send_func=self._relay_send,
                 log=lambda m, lv="info": logger.info(f"[bili_live] {m}"),
-                show_prefix=self.relay_prefix,
-                gift_min_yuan=self.relay_gift_min,
+                show_prefix=bool(self._cfg("xl_relay_prefix", True)),
+                gift_min_yuan=float(self._cfg("xl_relay_gift_min", 0) or 0),
+                danmaku_rate=int(self._cfg("xl_relay_danmaku_rate", 10) or 0),
+                danmaku_interval=float(self._cfg("xl_relay_danmaku_interval", 3) or 0),
             )
-            self.relay.start()
-        except Exception as exc:  # noqa: BLE001
+            if bool(self._cfg("xl_relay_enabled", True)):
+                self.relay.start()
+                logger.info(f"[bili_live] 监听转发已启动 · {len(self.relay.list_rules())} 条规则")
+            else:
+                logger.info("[bili_live] 监听转发已关闭（xl_relay_enabled = false）")
+        except Exception as e:  # noqa: BLE001
             self.relay = None
-            logger.warning(f"[bili_live] 转发模块启动失败: {exc}")
+            logger.error(f"[bili_live] 监听转发启动失败: {e}", exc_info=True)
 
-        # 注册管理页面用的 API（转发列表 / 删除规则）
+        # ── 开播 / 下播订阅通知 ──
+        # 用汐汐的 /bililive/api/rooms 做状态源：
+        # 它已经长连着 B 站，数据实时，不用我们再维护一套 cookie/风控。
         try:
-            self.context.register_web_api(
-                "/astrbot_plugin_bililive_info/relay-list",
-                self.web_relay_list,
-                ["GET"],
-                "监听转发列表",
+            self._store = LiveSubscriptionStore(
+                data_dir, log=lambda m, lv="info": logger.info(m)
             )
-            self.context.register_web_api(
-                "/astrbot_plugin_bililive_info/relay-delete",
-                self.web_relay_delete,
-                ["POST"],
-                "删除转发规则",
+            self._notifier = LiveNotifier(
+                self._store,
+                fetch_rooms=self._fetch_rooms_for_notify,
+                send_message=self._send_subscription_message,
+                check_interval=int(self._cfg("xl_notify_interval", 60) or 60),
+                log=lambda m, lv="info": logger.info(m),
+                live_tmpl=str(self._cfg("xl_notify_live_tmpl", "") or ""),
+                end_tmpl=str(self._cfg("xl_notify_end_tmpl", "") or ""),
             )
-            self.context.register_web_api(
-                "/astrbot_plugin_bililive_info/relay-min-price",
-                self.web_relay_min_price,
-                ["POST"],
-                "修改转发金额门槛",
+            self._notifier.start()
+            logger.info(
+                f"[bili_live] B站订阅通知已启用"
+                f"（{len(self._store.groups())} 个群 / "
+                f"{len(self._store.all_entries())} 条订阅）"
             )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] 注册管理页面 API 失败: {exc}")
 
-    async def _read_body(self) -> dict:
-        """
-        读插件 Web API 的请求体。
+            # ── 动态推送（和开播通知共用同一份订阅关系）──
+            self._dstore = DynamicStore(
+                data_dir, log=lambda m, lv="info": logger.info(m)
+            )
+            self._dnotifier = DynamicNotifier(
+                self._store,
+                self._dstore,
+                fetch_dynamics=self._fetch_dynamics_for_notify,
+                send_message=self._send_subscription_message,
+                check_interval=int(self._cfg("xl_dynamic_interval", 30) or 30),
+                log=lambda m, lv="info": logger.info(m),
+                render_card=self._render_dynamic_card,
+                tmpl_av=str(self._cfg("xl_dyn_tmpl_av", "") or ""),
+                tmpl_draw=str(self._cfg("xl_dyn_tmpl_draw", "") or ""),
+                tmpl_forward=str(self._cfg("xl_dyn_tmpl_forward", "") or ""),
+                tmpl_other=str(self._cfg("xl_dyn_tmpl_other", "") or ""),
+                append_url=bool(self._cfg("xl_dyn_tmpl_append_url", False)),
+                screenshot_enabled=bool(self._cfg("xl_dyn_screenshot", True)),
+            )
+            self._dnotifier.start()
+            logger.info(
+                f"[bili_live] 动态推送已启用（每 "
+                f"{int(self._cfg('xl_dynamic_interval', 30) or 30)} 秒）"
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[bili_live] 订阅通知初始化失败: {e}", exc_info=True)
 
-        AstrBot 4.29 里 handler 只收到 URL 路径参数（**path_values），
-        请求体要通过 astrbot.api.web.request（模块级单例）拿。
-
-        这里把每一步的结果都打进日志，方便排查「请求体读不到」的问题。
-        """
-        data = {}
+        # ── WebUI 管理接口 ──
+        # 「监听转发」页面的数据来源。之前一直没注册 → 页面报「未找到该路由」。
+        #
+        # ⚠️ 注册要延迟：initialize() 跑的时机可能早于 AstrBot 的
+        #    star_context 就绪，直接注册会静默失败（页面还是「未找到该路由」）。
+        #    这里注册一次，再起个后台任务兜底重试几次。
+        self._register_web_apis()
         try:
-            from astrbot.api.web import request  # type: ignore
-            logger.info(f"[bili_live] _read_body 开始 · method={getattr(request, 'method', '?')} "
-                        f"ctype={getattr(request, 'content_type', '?')}")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] 导入 request 失败: {exc}")
-            return data
-
-        # ① JSON
-        try:
-            j = await request.json(default=None)
-            logger.info(f"[bili_live] request.json() → {type(j).__name__} {str(j)[:200]}")
-            if isinstance(j, dict) and j:
-                data.update(j)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] request.json() 失败: {exc}")
-
-        # ② 原始 body（json 失败时用）
-        if not data:
-            try:
-                raw = await request.body()
-                logger.info(f"[bili_live] request.body() → {len(raw) if raw else 0} bytes: {raw[:200] if raw else b''}")
-                if raw:
-                    import json as _json
-                    try:
-                        j2 = _json.loads(raw)
-                        if isinstance(j2, dict) and j2:
-                            data.update(j2)
-                    except Exception:  # noqa: BLE001
-                        pass
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[bili_live] request.body() 失败: {exc}")
-
-        # ③ 表单
-        if not data:
-            try:
-                form = await request.form()
-                if form:
-                    data.update(dict(form))
-                    logger.info(f"[bili_live] request.form() → {dict(form)}")
-            except Exception:  # noqa: BLE001
-                pass
-
-        # ④ query
-        if not data:
-            try:
-                q = request.query
-                if q:
-                    data.update({k: q[k] for k in q})
-                    logger.info(f"[bili_live] request.query → {dict(data)}")
-            except Exception:  # noqa: BLE001
-                pass
-
-        logger.info(f"[bili_live] _read_body 结果: {data}")
-        return data
-
-    # ───────── 管理页面 API ─────────
-
-    async def web_relay_list(self, *args, **kwargs):
-        """
-        GET /astrbot_plugin_bililive_info/relay-list
-
-        给管理页面用：返回所有转发规则 + 房间元信息。
-
-        返回：
-            {
-              "success": true,
-              "groups": [
-                {
-                  "group": "A13C97...",
-                  "rooms": [
-                    {"roomId": 52030, "alias": "阿萨Aza", "anchor": "...", "live": true,
-                     "state": "open", "addedAt": 1795278771}
-                  ]
-                }
-              ],
-              "total": 1
-            }
-        """
-        if not getattr(self, "relay", None):
-            return {"success": False, "message": "转发模块未启用（请检查配置里的「启用监听转发」开关）"}
-
-        try:
-            meta = await self.relay.room_meta()
-        except Exception:  # noqa: BLE001
-            meta = {}
-
-        by_group: dict[str, list] = {}
-        for r in self.relay.list_rules():
-            gid = str(r.get("group") or "")
-            rid = int(r.get("roomId") or 0)
-            m = meta.get(rid) or {}
-            try:
-                mp = float(r.get("minPrice") or 0)
-            except (TypeError, ValueError):
-                mp = 0.0
-            item = {
-                "roomId": rid,
-                "alias": str(r.get("alias") or ""),
-                "anchor": str(m.get("anchor") or ""),
-                "face": str(m.get("face") or ""),
-                "live": bool(m.get("live")),
-                "state": str(m.get("state") or ""),
-                "minPrice": mp,
-                "addedAt": int(r.get("addedAt") or 0),
-            }
-            by_group.setdefault(gid, []).append(item)
-
-        groups = []
-        for gid, rooms in by_group.items():
-            rooms.sort(key=lambda x: (not x["live"], x["alias"] or str(x["roomId"])))
-            groups.append({"group": gid, "rooms": rooms})
-
-        return {
-            "success": True,
-            "groups": groups,
-            "total": sum(len(g["rooms"]) for g in groups),
-            "prefix": self.relay_prefix,
-            "giftMin": self.relay_gift_min,
-        }
-
-    async def web_relay_min_price(self, **kwargs):
-        """
-        POST /astrbot_plugin_bililive_info/relay-min-price
-
-        改某条规则的最低礼物金额。
-        请求体：{"group": "...", "roomId": 52030, "minPrice": 1}
-        minPrice = 0 表示不限制（用全局配置）
-
-        ⚠️ AstrBot 4.29 的 web api handler **只拿到 URL 路径参数**，
-        请求体必须通过 PluginRequest 读，不能靠函数形参。
-        """
-        if not getattr(self, "relay", None):
-            return {"success": False, "message": "转发模块未启用"}
-
-        data = await self._read_body()
-
-        gid = str(data.get("group") or "")
-        try:
-            rid = int(data.get("roomId") or 0)
-            mp = float(data.get("minPrice") or 0)
-        except (TypeError, ValueError):
-            return {"success": False, "message": "参数格式错误"}
-
-        if not gid or not rid:
-            return {"success": False, "message": "缺少 group 或 roomId"}
-        if mp < 0:
-            return {"success": False, "message": "金额不能为负数"}
-
-        ok = self.relay.set_rule_min_price(gid, rid, mp)
-        logger.info(f"[bili_live] 改金额门槛 group={gid[:16]}… room={rid} minPrice={mp} ok={ok}")
-        return {"success": ok, "message": "已保存" if ok else "规则不存在"}
-
-    async def web_relay_delete(self, **kwargs):
-        """
-        POST /astrbot_plugin_bililive_info/relay-delete
-
-        删除一条转发规则。
-        请求体：{"group": "...", "roomId": 52030}
-        """
-        if not getattr(self, "relay", None):
-            return {"success": False, "message": "转发模块未启用"}
-
-        data = await self._read_body()
-
-        gid = str(data.get("group") or "")
-        try:
-            rid = int(data.get("roomId") or 0)
-        except (TypeError, ValueError):
-            rid = 0
-
-        if not gid or not rid:
-            return {"success": False, "message": "缺少 group 或 roomId"}
-
-        ok = self.relay.remove_rule(gid, rid)
-        logger.info(f"[bili_live] 删除转发规则 group={gid[:16]}… room={rid} ok={ok}")
-        return {"success": ok, "message": "已删除" if ok else "规则不存在"}
-
-    async def terminate(self) -> None:
-        """插件卸载/重载时断开转发连接"""
-        try:
-            if getattr(self, "relay", None):
-                await self.relay.stop()
+            asyncio.create_task(self._ensure_web_apis_registered())
         except Exception:  # noqa: BLE001
             pass
 
-    # ───────── 主动推送到群 ─────────
-
-    async def _send_official_direct(self, platform, group_openid: str, text: str) -> bool:
-        """
-        直接用 botpy 客户端发群消息，绕过 AstrBot 的 scene 缓存。
-
-        背景
-        ────
-        AstrBot 的 send_by_session 在群会话里会做：
-            session.session_id.rsplit("_", 1)[-1]
-        但如果 session_id 里带下划线（群 openid 本身不含，是我们拼错了格式），
-        截断后查不到 _session_scene → 判定为非 group →
-            [QQOfficial] No cached msg_id for session ... skip send_by_session
-        消息被静默丢弃（不抛异常，最坑）。
-
-        这里直接调 client.api.post_group_message，不依赖任何缓存。
-        """
-        import random as _random
-
-        client = getattr(platform, "client", None) or getattr(platform, "_client", None)
-        if client is None:
-            return False
-        api = getattr(client, "api", None)
-        if api is None or not hasattr(api, "post_group_message"):
-            return False
-
-        try:
-            ret = await api.post_group_message(
-                group_openid=group_openid,
-                content=text,
-                msg_type=0,
-                msg_seq=_random.randint(1, 100000),
-            )
-            ret_id = getattr(ret, "id", None) or (ret.get("id") if isinstance(ret, dict) else None)
-            logger.info(f"[bili_live] 直连发送成功 group={group_openid[:20]} id={ret_id}")
-            return True
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] 直连发送失败: {exc}")
-            return False
-
-    async def _relay_send(self, group_id: str, text: str) -> bool:
-        """
-        把一条文本发到指定群。
-
-        AstrBot 4.29 的两种平台发送方式：
-          · qq_official → 优先直连 botpy（绕过 scene 缓存），失败再退回 send_by_session
-          · aiocqhttp   → context.send_message("{meta.id}:GroupMessage:{群号}")
-        """
-        from astrbot.core.message.message_event_result import MessageChain
-
-        chain = MessageChain(chain=[Plain(text)])
-        gid = str(group_id)
-        # 注意：group_id 本身就是纯群 openid（如 A13C979D...），**不要**再切下划线。
-        # unified_msg_origin 里的 "用户openid_群openid" 复合串是另一回事，
-        # AstrBot 的 send_by_session 内部会 rsplit("_",1)[-1] 取群部分。
-
-        OFFICIAL = ("qq_official", "qqbot", "qq_official_webhook")
-
-        # ── QQ 官方机器人 ──
-        for platform in self.context.platform_manager.platform_insts:
+    async def _ensure_web_apis_registered(self) -> None:
+        """确保 WebUI 接口注册成功（最多重试 5 次）。"""
+        for i in range(5):
+            await asyncio.sleep(2.0 * (i + 1))
             try:
-                meta = platform.meta()
-            except Exception:  # noqa: BLE001
-                continue
-            if meta.name not in OFFICIAL:
-                continue
-
-            # ① 优先直连 botpy（AstrBot 的 send_by_session 会因缓存缺失静默丢消息）
-            if await self._send_official_direct(platform, gid, text):
-                return True
-
-            # ② 退回官方 send_by_session
-            try:
-                from astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter import (  # noqa: E501
-                    MessageSesion,
-                    MessageType,
-                )
-                session = MessageSesion(meta.id, MessageType.GROUP_MESSAGE, gid)
-                await platform.send_by_session(session, chain)
-                return True
-            except ImportError:
-                pass
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[bili_live] send_by_session 失败: {exc}")
-
-        # ── OneBot / 其它平台 ──
-        try:
-            origin = None
-            for platform in self.context.platform_manager.platform_insts:
+                apis = []
                 try:
-                    meta = platform.meta()
+                    apis = list(self.context.registered_web_apis or [])
+                except Exception:  # noqa: BLE001
+                    pass
+                mine = [
+                    a for a in apis
+                    if "bililive_info/relay-" in str(a[0])
+                    or "bililive_info/subs-" in str(a[0])
+                    or "bililive_info/groups-list" in str(a[0])
+                ]
+                if len(mine) >= 11:
+                    logger.info(f"[bili_live] WebUI 接口确认已注册（{len(mine)} 个）")
+                    return
+                self._register_web_apis()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[bili_live] WebUI 接口重试 {i + 1} 失败: {e}")
+
+    def _register_web_apis(self) -> None:
+        """注册插件自定义页面用的 API。
+
+        路径会被 AstrBot 统一挂到：
+            /api/plug/astrbot_plugin_bililive_info/<这里的 path>
+        页面里 fetch 的就是这个前缀。
+        """
+        P = "astrbot_plugin_bililive_info"
+
+        async def relay_list():
+            """监听转发列表（页面主数据）。"""
+            try:
+                if not self.relay:
+                    return {
+                        "success": True,
+                        "groups": [],
+                        "total": 0,
+                        "prefix": True,
+                        "giftMin": 0,
+                        "message": "监听转发未启用",
+                    }
+                rules = self.relay.list_rules()
+                # 按群聚合：{group: {group, rooms: [...]}}
+                by_group: dict[str, dict] = {}
+                for r in rules:
+                    gid = str(r.get("group") or "")
+                    if not gid:
+                        continue
+                    g = by_group.setdefault(gid, {"group": gid, "rooms": []})
+                    g["rooms"].append({
+                        "roomId": int(r.get("roomId") or 0),
+                        "alias": str(r.get("alias") or ""),
+                        "minPrice": float(r.get("minPrice") or 0),
+                        "addedAt": int(r.get("addedAt") or 0),
+                        # 5 类事件开关（缺字段用默认值）
+                        "kinds": self.relay.rule_kinds(gid, int(r.get("roomId") or 0)),
+                    })
+                # 补主播名 / 是否在播
+                try:
+                    client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+                    rooms_meta = {int(x.get("roomId") or 0): x for x in await client.get_rooms()}
+                except Exception:  # noqa: BLE001
+                    rooms_meta = {}
+                groups = []
+                # 头像缓存（同一 URL 只下载一次，转发/订阅共用）
+                face_cache: dict[str, str] = getattr(self, "_face_cache", None) or {}
+                self._face_cache = face_cache
+
+                for g in by_group.values():
+                    for rm in g["rooms"]:
+                        meta = rooms_meta.get(rm["roomId"]) or {}
+                        anchor = meta.get("anchor") or {}
+                        rm["uname"] = str(anchor.get("uname") or "")
+                        rm["live"] = int(anchor.get("liveStatus") or 0) == 1
+                        # 头像：和订阅页一样转 data URI（B 站 CDN 防盗链）
+                        raw_face = str(anchor.get("face") or "")
+                        if raw_face:
+                            if raw_face in face_cache:
+                                rm["face"] = face_cache[raw_face]
+                            else:
+                                try:
+                                    data_uri = await self._fetch_image_data_uri(raw_face)
+                                    face_cache[raw_face] = data_uri
+                                    rm["face"] = data_uri
+                                except Exception:  # noqa: BLE001
+                                    rm["face"] = ""
+                        else:
+                            rm["face"] = ""
+                    g["rooms"].sort(key=lambda x: x["roomId"])
+                    # 群名（拿不到就空着，页面显示 openid）
+                    gid_openid = self._group_openid(g["group"])
+                    g["groupOpenid"] = gid_openid
+                    try:
+                        g["groupName"] = await self._qq_group_name(gid_openid)
+                    except Exception:  # noqa: BLE001
+                        g["groupName"] = ""
+                    groups.append(g)
+                groups.sort(key=lambda x: (x.get("groupName") or "", x["group"]))
+                return {
+                    "success": True,
+                    "groups": groups,
+                    "total": len(rules),
+                    "prefix": bool(getattr(self.relay, "show_prefix", True)),
+                    "giftMin": float(getattr(self.relay, "gift_min_yuan", 0) or 0),
+                }
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] relay-list 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"读取失败: {e}"}
+
+        async def relay_remove():
+            """删除一条转发规则。"""
+            try:
+                from quart import request
+
+                payload = {}
+                try:
+                    if request.is_json:
+                        payload = await request.get_json(silent=True) or {}
+                except Exception:  # noqa: BLE001
+                    payload = {}
+                payload.update(request.args)
+                gid = str(payload.get("group") or "").strip()
+                rid = int(payload.get("room") or 0)
+                if not gid or not rid:
+                    return {"success": False, "message": "缺少 group 或 room 参数"}
+                if not self.relay:
+                    return {"success": False, "message": "监听转发未启用"}
+                ok = self.relay.remove_rule(gid, rid)
+                return {"success": bool(ok), "message": "已删除" if ok else "规则不存在"}
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] relay-remove 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"删除失败: {e}"}
+
+        async def relay_add():
+            """手动添加一条监听转发规则（等价于群里发 /添加监听转发）。"""
+            try:
+                from quart import request
+
+                payload = {}
+                try:
+                    if request.is_json:
+                        payload = await request.get_json(silent=True) or {}
+                except Exception:  # noqa: BLE001
+                    payload = {}
+                payload.update(request.args)
+
+                gid_full = str(payload.get("group") or "").strip()
+                raw = str(payload.get("target") or "").strip()
+                if not gid_full or not raw:
+                    return {"success": False, "message": "缺少 group 或 target 参数"}
+                if not self.relay:
+                    return {"success": False, "message": "监听转发未启用"}
+
+                # 解析主播（UID 或房间号）
+                client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+                uid, info = await self._resolve_uid_or_room(client, raw)
+                if not uid:
+                    return {"success": False, "message": f"找不到 {raw} 对应的直播间"}
+
+                room_id = int(info.get("room_id") or 0)
+                uname = str(info.get("uname") or "")
+                gid = self._group_openid(gid_full)
+
+                ok = self.relay.add_rule(gid_full, room_id, alias=uname)
+                if not ok:
+                    return {
+                        "success": False,
+                        "message": f"该群已在转发房间 {room_id}（{uname}）",
+                    }
+
+                # 顺手加进汐汐监听，否则没有事件来源
+                try:
+                    await client.add_room(room_id)
+                except Exception:  # noqa: BLE001
+                    pass
+
+                logger.info(f"[bili_live] 转发规则已添加: {gid[:12]}… ← {uname}({room_id})")
+                return {
+                    "success": True,
+                    "message": f"已添加转发：{uname or room_id}",
+                    "roomId": room_id,
+                    "uname": uname,
+                }
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] relay-add 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"添加失败: {e}"}
+
+        async def relay_set_kind():
+            """改某条转发规则的某类事件开关。"""
+            try:
+                from quart import request
+
+                payload = {}
+                try:
+                    if request.is_json:
+                        payload = await request.get_json(silent=True) or {}
+                except Exception:  # noqa: BLE001
+                    payload = {}
+                payload.update(request.args)
+
+                gid = str(payload.get("group") or "").strip()
+                rid = int(payload.get("room") or 0)
+                kind = str(payload.get("kind") or "").strip()
+                enabled = bool(payload.get("enabled"))
+                if not gid or not rid or not kind:
+                    return {"success": False, "message": "缺少参数"}
+                if not self.relay:
+                    return {"success": False, "message": "监听转发未启用"}
+                ok = self.relay.set_rule_kind(gid, rid, kind, enabled)
+                return {
+                    "success": bool(ok),
+                    "message": "已保存" if ok else "规则不存在或类型非法",
+                    "kinds": self.relay.rule_kinds(gid, rid),
+                }
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] relay-set-kind 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"保存失败: {e}"}
+
+        async def relay_set_price():
+            """修改某条规则的礼物最低金额。"""
+            try:
+                from quart import request
+
+                payload = {}
+                try:
+                    if request.is_json:
+                        payload = await request.get_json(silent=True) or {}
+                except Exception:  # noqa: BLE001
+                    payload = {}
+                payload.update(request.args)
+                gid = str(payload.get("group") or "").strip()
+                rid = int(payload.get("room") or 0)
+                price = float(payload.get("minPrice") or 0)
+                if not gid or not rid:
+                    return {"success": False, "message": "缺少 group 或 room 参数"}
+                if not self.relay:
+                    return {"success": False, "message": "监听转发未启用"}
+                ok = self.relay.set_rule_min_price(gid, rid, price)
+                return {"success": bool(ok), "message": "已保存" if ok else "规则不存在"}
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] relay-set-price 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"保存失败: {e}"}
+
+        # ── B站订阅（开播/下播通知）管理 ──
+
+        async def subs_list():
+            """本群/全部群的B站订阅列表。"""
+            try:
+                if self._store is None:
+                    return {"success": True, "groups": [], "total": 0, "message": "订阅功能未初始化"}
+
+                # 拉一次房间状态，标出谁在播
+                live_map: dict[str, int] = {}
+                try:
+                    client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+                    for r in (await client.get_rooms()) or []:
+                        if not isinstance(r, dict):
+                            continue
+                        a = r.get("anchor") or {}
+                        u = str(a.get("uid") or "")
+                        if u:
+                            live_map[u] = int(a.get("liveStatus") or 0)
+                except Exception:  # noqa: BLE001
+                    pass
+
+                groups = []
+                total = 0
+                # 头像缓存（同一 UID 只下载一次）
+                face_cache: dict[str, str] = getattr(self, "_face_cache", None) or {}
+                self._face_cache = face_cache
+
+                for origin, uids in ((self._store.data.get("groups") or {}).items()):
+                    if not isinstance(uids, dict):
+                        continue
+                    rooms = []
+                    for uid, info in uids.items():
+                        if not isinstance(info, dict):
+                            continue
+                        raw_face = str(info.get("face") or "")
+                        # ⚠️ B 站 CDN 防盗链：浏览器直连 403，插件接口又要鉴权，
+                        #    而 <img> 标签没法带 Authorization 头。
+                        #    → 后端把头像下载下来转成 data URI，直接内联进 JSON。
+                        #    这样页面上是 <img src="data:image/...">，不发任何请求。
+                        face_data = ""
+                        if raw_face:
+                            if raw_face in face_cache:
+                                face_data = face_cache[raw_face]
+                            else:
+                                try:
+                                    face_data = await self._fetch_image_data_uri(raw_face)
+                                    face_cache[raw_face] = face_data
+                                except Exception:  # noqa: BLE001
+                                    face_data = ""
+                        rooms.append({
+                            "uid": str(uid),
+                            "uname": str(info.get("uname") or ""),
+                            "roomId": int(info.get("room_id") or 0),
+                            "live": live_map.get(str(uid)) == 1,
+                            "atAll": bool(info.get("at_all")),
+                            # 通知开关（缺字段视为开启）
+                            "notifyLive": bool(int(info.get("notify_live", 1) or 0)),
+                            "notifyDynamic": bool(int(info.get("notify_dynamic", 1) or 0)),
+                            "addedBy": str(info.get("added_by") or ""),
+                            "addedAt": int(info.get("added_at") or 0),
+                            "lastLive": int(info.get("last_live") or 0),
+                            # 头像：data URI（可直接给 img.src），拿不到就空
+                            "face": face_data,
+                        })
+                    rooms.sort(key=lambda x: x["roomId"])
+                    total += len(rooms)
+                    gid = self._group_openid(origin)
+                    # 查群名（QQ 官方 API 能拿到 group_name，拿不到就空着）
+                    gname = await self._qq_group_name(gid)
+                    groups.append({
+                        "group": gid,
+                        "groupName": gname,
+                        "origin": str(origin),
+                        "rooms": rooms,
+                    })
+                groups.sort(key=lambda x: x["group"])
+                return {"success": True, "groups": groups, "total": total}
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] subs-list 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"读取失败: {e}"}
+
+        async def subs_remove():
+            """删除一条B站订阅。"""
+            try:
+                from quart import request
+
+                payload = {}
+                try:
+                    if request.is_json:
+                        payload = await request.get_json(silent=True) or {}
+                except Exception:  # noqa: BLE001
+                    payload = {}
+                payload.update(request.args)
+
+                origin = str(payload.get("origin") or "").strip()
+                uid = str(payload.get("uid") or "").strip()
+                if not origin or not uid:
+                    return {"success": False, "message": "缺少 origin 或 uid 参数"}
+                if self._store is None:
+                    return {"success": False, "message": "订阅功能未初始化"}
+                ok = self._store.remove(origin, uid)
+                return {"success": bool(ok), "message": "已删除" if ok else "订阅不存在"}
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] subs-remove 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"删除失败: {e}"}
+
+        async def subs_add():
+            """手动添加一条订阅（给页面用，等价于群里发 /B站订阅）。"""
+            try:
+                from quart import request
+
+                payload = {}
+                try:
+                    if request.is_json:
+                        payload = await request.get_json(silent=True) or {}
+                except Exception:  # noqa: BLE001
+                    payload = {}
+                payload.update(request.args)
+
+                origin = str(payload.get("origin") or "").strip()
+                raw = str(payload.get("target") or "").strip()
+                at_all = bool(payload.get("atAll"))
+                if not origin or not raw:
+                    return {"success": False, "message": "缺少 origin 或 target 参数"}
+                if self._store is None:
+                    return {"success": False, "message": "订阅功能未初始化"}
+
+                client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+                uid, info = await self._resolve_uid_or_room(client, raw)
+                if not uid:
+                    return {"success": False, "message": f"找不到 {raw} 对应的直播间"}
+
+                room_id = int(info.get("room_id") or 0)
+                uname = str(info.get("uname") or "")
+                live_now = int(info.get("live_status") or 0)
+                try:
+                    await client.add_room(room_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._store.add(
+                    origin, uid, uname, room_id,
+                    added_by="WebUI", at_all=at_all, last_live=live_now,
+                    face=str(info.get("face") or ""),
+                )
+                return {
+                    "success": True,
+                    "message": f"已订阅 {uname or uid}",
+                    "uid": uid, "uname": uname, "roomId": room_id,
+                }
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] subs-add 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"添加失败: {e}"}
+
+        async def subs_set_notify():
+            """改某条订阅的「直播通知」/「动态通知」开关。"""
+            try:
+                from quart import request
+
+                payload = {}
+                try:
+                    if request.is_json:
+                        payload = await request.get_json(silent=True) or {}
+                except Exception:  # noqa: BLE001
+                    payload = {}
+                payload.update(request.args)
+
+                origin = str(payload.get("origin") or "").strip()
+                uid = str(payload.get("uid") or "").strip()
+                if not origin or not uid:
+                    return {"success": False, "message": "缺少 origin 或 uid"}
+                if self._store is None:
+                    return {"success": False, "message": "订阅功能未初始化"}
+
+                live = payload.get("live")
+                dyn = payload.get("dynamic")
+                ok = self._store.set_notify(
+                    origin, uid,
+                    live=None if live is None else int(bool(live)),
+                    dynamic=None if dyn is None else int(bool(dyn)),
+                )
+                if not ok:
+                    return {"success": False, "message": "订阅不存在"}
+                return {
+                    "success": True,
+                    "message": "已保存",
+                    "notifyLive": self._store.notify_live(origin, uid),
+                    "notifyDynamic": self._store.notify_dynamic(origin, uid),
+                }
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] subs-set-notify 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"保存失败: {e}"}
+
+        async def groups_list():
+            """机器人见过的所有 QQ 群（给订阅页下拉框用）。"""
+            try:
+                groups = await self._list_qq_groups()
+                # 补充：哪些群已经有订阅了
+                subscribed: set[str] = set()
+                try:
+                    if self._store:
+                        for origin in (self._store.data.get("groups") or {}):
+                            subscribed.add(self._group_openid(origin))
+                except Exception:  # noqa: BLE001
+                    pass
+                for g in groups:
+                    g["subscribed"] = g["openid"] in subscribed
+                return {"success": True, "groups": groups, "total": len(groups)}
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[bili_live] groups-list 失败: {e}", exc_info=True)
+                return {"success": False, "message": f"读取失败: {e}"}
+
+        async def img_proxy():
+            """代理 B 站头像/图片。
+
+            ⚠️ 为什么要代理：
+               B 站 CDN（i0/i1.hdslb.com）有防盗链，
+               浏览器直接从页面 <img src> 请求时不带 Referer，
+               会被拒（403）。由后端带上 Referer 取一次再转回来就没事。
+
+            用法：/img-proxy?u=<urlencoded B站图片地址>
+            """
+            try:
+                from quart import Response, request
+
+                raw = str(request.args.get("u") or "").strip()
+                if not raw:
+                    return Response(b"", status=400)
+                # 只允许 B 站域名，防 SSRF
+                if not re.match(
+                    r"^https?://(i0|i1|i2)\.hdslb\.com/", raw
+                ):
+                    return Response(b"", status=403)
+
+                import aiohttp
+
+                tmo = aiohttp.ClientTimeout(total=15)
+                async with aiohttp.ClientSession(timeout=tmo) as sess:
+                    async with sess.get(
+                        raw,
+                        headers={
+                            "User-Agent": (
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+                            ),
+                            "Referer": "https://live.bilibili.com/",
+                        },
+                    ) as resp:
+                        if resp.status != 200:
+                            return Response(b"", status=resp.status)
+                        data = await resp.read()
+                        ctype = resp.headers.get("Content-Type") or "image/jpeg"
+
+                return Response(
+                    data,
+                    status=200,
+                    headers={
+                        "Content-Type": ctype,
+                        "Cache-Control": "public, max-age=86400",
+                    },
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[bili_live] 图片代理失败: {e}")
+                try:
+                    from quart import Response
+
+                    return Response(b"", status=500)
+                except Exception:  # noqa: BLE001
+                    return {"success": False}
+
+        try:
+            self.context.register_web_api(
+                f"/{P}/relay-list", relay_list, ["GET"], "监听转发列表"
+            )
+            self.context.register_web_api(
+                f"/{P}/relay-add", relay_add, ["POST"], "添加监听转发"
+            )
+            self.context.register_web_api(
+                f"/{P}/relay-remove", relay_remove, ["POST"], "删除转发规则"
+            )
+            self.context.register_web_api(
+                f"/{P}/relay-set-price", relay_set_price, ["POST"], "修改礼物门槛"
+            )
+            self.context.register_web_api(
+                f"/{P}/relay-set-kind", relay_set_kind, ["POST"], "开关转发事件类型"
+            )
+            self.context.register_web_api(
+                f"/{P}/subs-list", subs_list, ["GET"], "B站订阅列表"
+            )
+            self.context.register_web_api(
+                f"/{P}/subs-remove", subs_remove, ["POST"], "删除B站订阅"
+            )
+            self.context.register_web_api(
+                f"/{P}/subs-add", subs_add, ["POST"], "添加B站订阅"
+            )
+            self.context.register_web_api(
+                f"/{P}/subs-set-notify", subs_set_notify, ["POST"], "开关某条订阅的通知"
+            )
+            self.context.register_web_api(
+                f"/{P}/groups-list", groups_list, ["GET"], "机器人所在的 QQ 群列表"
+            )
+            self.context.register_web_api(
+                f"/{P}/img-proxy", img_proxy, ["GET"], "B站图片代理"
+            )
+            logger.info("[bili_live] WebUI 接口已注册（转发 + 订阅 + 群列表 + 图片代理）")
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[bili_live] WebUI 接口注册失败: {e}", exc_info=True)
+
+    async def _fetch_image_data_uri(self, url: str) -> str:
+        """下载图片并转成 data URI（可直接塞进 <img src>）。
+
+        为什么需要：B 站 CDN 有防盗链，浏览器直连会 403；
+        而 AstrBot 的插件接口又都要鉴权，<img> 标签带不了 Authorization 头。
+        所以在后端取一次、转 base64 内联，页面就不用再发请求了。
+
+        体积控制：
+          头像框只有 34px，没必要传原图。B 站图片支持
+          「@<宽>w_<高>h_1c.webp」缩略参数，能把 1.2MB 的装扮图
+          压到 3KB。优先取缩略图，失败再取原图。
+        """
+        raw = str(url or "").strip()
+        if not raw.startswith(("http://", "https://")):
+            return ""
+
+        # 已经是缩略图 / data URI 就不动
+        import aiohttp
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://live.bilibili.com/",
+        }
+        # 候选：先缩略图（webp → avif），最后原图
+        cands = []
+        if "@" not in raw:
+            cands.append(raw + "@96w_96h_1c.webp")
+            cands.append(raw + "@96w_96h_1c.avif")
+        cands.append(raw)
+
+        tmo = aiohttp.ClientTimeout(total=12)
+        async with aiohttp.ClientSession(timeout=tmo) as sess:
+            for u in cands:
+                try:
+                    async with sess.get(u, headers=headers) as resp:
+                        if resp.status != 200:
+                            continue
+                        data = await resp.read()
+                        ctype = (resp.headers.get("Content-Type") or "image/jpeg")
+                        ctype = ctype.split(";")[0].strip() or "image/jpeg"
+                    # 大于 400KB 的不要（会把 JSON 撑爆），换下一个候选
+                    if not data or len(data) > 400 * 1024:
+                        continue
+                    b64 = base64.b64encode(data).decode("ascii")
+                    return f"data:{ctype};base64,{b64}"
                 except Exception:  # noqa: BLE001
                     continue
-                origin = f"{meta.id}:GroupMessage:{gid}"
-                break
-            if not origin:
-                logger.warning("[bili_live] 找不到可用平台，无法发群消息")
-                return False
-            await self.context.send_message(origin, chain)
-            return True
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] 发送到群 {gid} 失败: {exc}")
+        return ""
+
+    async def _qq_group_name(self, group_openid: str) -> str:
+        """用 QQ 官方 API 查群名字。
+
+        端点：GET /v2/groups/{group_openid}/info
+        返回字段里 **只有 group_name / group_member_num**，
+        **没有群头像** —— 这是 QQ 官方机器人的接口限制，拿不到群头像。
+
+        Args:
+            group_openid: 32 位群 openid（不是完整 origin）
+
+        Returns:
+            群名字；查不到返回空串（页面会退化成显示 openid）
+        """
+        gid = str(group_openid or "").strip()
+        if not gid:
+            return ""
+
+        # 简单进程内缓存，避免每次刷新列表都请求
+        cache = getattr(self, "_group_name_cache", None)
+        if cache is None:
+            cache = {}
+            self._group_name_cache = cache
+        now = time.time()
+        hit = cache.get(gid)
+        if hit and now - hit[0] < 3600:
+            return hit[1]
+
+        try:
+            platform = self.context.get_platform_inst(
+                _find_qq_platform_id(self.context)
+            )
+            bot = getattr(platform, "client", None)
+            api = getattr(bot, "api", None)
+            if api is None:
+                return ""
+
+            from botpy.http import Route
+
+            route = Route(
+                "GET", "/v2/groups/{group_openid}/info", group_openid=gid
+            )
+            resp = await asyncio.wait_for(
+                api._http.request(route), timeout=5.0
+            )
+            name = ""
+            if isinstance(resp, dict):
+                name = str(resp.get("group_name") or "").strip()
+            # 空结果也缓存（1 小时内不重复请求），避免页面卡
+            cache[gid] = (now, name)
+            if name:
+                logger.info(f"[bili_live] 群名 {gid[:12]}… = {name}")
+            return name
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[bili_live] 查群名失败 {gid[:12]}…: {e}")
+            cache[gid] = (now, "")
+            return ""
+
+    async def _list_qq_groups(self, limit: int = 100) -> list:
+        """列出机器人见过的所有 QQ 群（带群名）。
+
+        ⚠️ QQ 官方 API 没有「列出机器人所在群」的接口，
+           只能从 AstrBot 自己的数据库里翻历史记录：
+
+           data_v4.db 的 umo_aliases 表：
+             umo        完整会话 id：qqbot:GroupMessage:<机器人ID>_<群openid>
+             auto_name  群名（AstrBot 收到消息时自动补的）
+             user_alias 用户自定义别名（优先用这个）
+
+           同一个群在不同机器人下会有多条记录，
+           按「群 openid」（下划线后半段）去重。
+
+        Returns:
+            [{"openid": "A13C...", "origin": "qqbot:GroupMessage:...", "name": "测试"}, ...]
+        """
+        out = []
+        seen = set()
+        try:
+            import sqlite3
+
+            from astrbot.core.config.default import DB_PATH
+
+            conn = sqlite3.connect(DB_PATH)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT umo, auto_name, user_alias FROM umo_aliases "
+                "WHERE umo LIKE '%GroupMessage%' ORDER BY id DESC LIMIT 500"
+            )
+            rows = cur.fetchall()
+            conn.close()
+
+            for row in rows:
+                umo = str(row["umo"] or "")
+                if not umo:
+                    continue
+                openid = self._group_openid(umo)
+                if not openid or openid in seen:
+                    continue
+                name = str(row["user_alias"] or "").strip() or str(
+                    row["auto_name"] or ""
+                ).strip()
+                seen.add(openid)
+                out.append({
+                    "openid": openid,
+                    "origin": umo,          # 完整 origin，直接拿来用
+                    "name": name,           # 群名（可能为空）
+                })
+                if len(out) >= limit:
+                    break
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[bili_live] 读群列表失败: {e}")
+
+        out.sort(key=lambda x: (x["name"] or "zzz", x["openid"]))
+        return out
+
+    async def _relay_send(self, group_id: str, text: str = "") -> bool:
+        """把转发文字发到指定群。
+
+        ⚠️ 为什么不能直接用 context.send_message：
+           AstrBot 的 send_message 文档明确写了
+           「qq_official(QQ 官方 API 平台) 不支持此方法」，
+           而本插件用的正是 qq_official。
+
+        所以走「直连发送」：找到 qq_official 平台适配器，
+        直接调它的 client.api.post_group_message(group_openid=..., ...)。
+
+        group_id 可能是：
+           · 纯 group_openid：A13C979D1EE90713E3F294C903761CED
+           · unified_msg_origin：qqbot:GroupMessage:84CE..._A13C...
+           · 会话 id：84CE..._A13C...
+        统一由 _group_openid() 转成纯 openid。
+        """
+        if not group_id or not text:
             return False
+
+        gid = self._group_openid(group_id)
+        if not gid:
+            logger.warning(f"[bili_live] 无法解析 group_openid: {group_id}")
+            return False
+
+        try:
+            platform = self.context.get_platform_inst(
+                _find_qq_platform_id(self.context)
+            )
+        except Exception:  # noqa: BLE001
+            platform = None
+
+        if platform is None:
+            # 兜底：实在找不到平台适配器，试试通用 send_message
+            try:
+                await self.context.send_message(group_id, [Plain(text)])
+                return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[bili_live] 转发到 {group_id} 失败（无平台适配器）: {e}")
+                return False
+
+        try:
+            api = getattr(getattr(platform, "client", None), "api", None)
+            if api is None:
+                logger.warning("[bili_live] qq_official 适配器没有 client.api")
+                return False
+            await api.post_group_message(
+                group_openid=gid,
+                msg_type=0,
+                content=text,
+            )
+            logger.info(f"[bili_live] 直连发送成功 group={gid[:20]}…")
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[bili_live] 直连发送失败 group={gid[:20]}…: {e}")
+            return False
+
+    async def terminate(self) -> None:
+        """插件卸载/重载时停掉所有后台任务。"""
+        try:
+            if self.relay:
+                await self.relay.stop()
+                logger.info("[bili_live] 监听转发已停止")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._dnotifier:
+                await self._dnotifier.stop()
+            if self._notifier:
+                await self._notifier.stop()
+                logger.info("[bili_live] 订阅通知轮询已停止")
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ───────── 订阅通知的后端支撑 ─────────
+
+    async def _render_dynamic_card(self, *, uname: str, item: dict):
+        """把一条动态渲染成图片 —— 直接截 B 站官方页面。
+
+        为什么用网页截图而不是手绘 HTML：
+          B 站动态排版复杂（表情、图文混排、多图九宫格、话题标签…），
+          手写 HTML 很难 100% 还原；而直接打开官方动态页、
+          截取 .bili-opus-view 那个「框」，效果和 B 站 App 完全一致，
+          而且 B 站改版时也不用跟着改代码。
+
+        失败返回 None，调用方会退回视频封面或纯文字。
+        """
+        try:
+            from .dynamic_shot import load_auth_cookies, screenshot_dynamic
+        except ImportError:  # type: ignore
+            from dynamic_shot import load_auth_cookies, screenshot_dynamic  # type: ignore
+
+        # 开关：关掉就直接返回 None（只发文字）
+        if not bool(self._cfg("xl_dyn_screenshot", True)):
+            return None
+
+        dyn_id = str(item.get("id") or "").strip()
+        if not dyn_id:
+            return None
+
+        # B 站 cookie（能从汐汐目录读就读，读不到也能截图）
+        cookies = {}
+        try:
+            # AstrBot 容器里通常访问不到汐汐目录，这里尝试几个常见位置
+            for fp in (
+                "/AstrBot/data/bilibili-auth.json",
+                "/vol1/1000/docker/xixitools/data/bililive/bilibili-auth.json",
+            ):
+                cookies = load_auth_cookies(fp)
+                if cookies:
+                    break
+        except Exception:  # noqa: BLE001
+            cookies = {}
+
+        try:
+            png = await screenshot_dynamic(dyn_id, cookies=cookies)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[bili_live] 动态截图失败 {dyn_id}: {e}")
+            return None
+
+        return png
+
+    async def _fetch_dynamics_for_notify(self, uid: int, limit: int = 5) -> list[dict]:
+        """给 DynamicNotifier 用：拉某个 UP 主的最新动态。
+
+        走汐汐工具箱的 /bililive/api/dynamics：
+        B 站动态接口有风控（-352），必须带登录 Cookie，
+        而登录态在汐汐那边，插件拿不到。
+        """
+        client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+        try:
+            return await client.get_dynamics(int(uid), int(limit))
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[bili_live] 拉动态失败 {uid}: {e}")
+            return []
+
+    async def _fetch_rooms_for_notify(self) -> list[dict]:
+        """给 LiveNotifier 用：拉房间列表 + 直播间封面/分区/开播时间。
+
+        ⚠️ 汐汐的 /rooms 只有 uid/uname/face/title/liveStatus，
+           **没有** 直播间封面、直播分区、开播时间。
+           这些是通知模板必需的，所以要额外查 B 站 get_info 补上：
+
+              cover      直播间封面      user_cover（不是 face 头像！）
+              area       直播分区        parent_area_name · area_name
+              liveStart  开播时间戳      live_time
+        """
+        client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+        try:
+            rooms = await client.get_rooms()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[bili_live] 拉房间列表失败: {e}")
+            return []
+        if not isinstance(rooms, list) or not rooms:
+            return rooms if isinstance(rooms, list) else []
+
+        # 只给「已订阅」的房间补详情，省请求
+        want: set[int] = set()
+        try:
+            if self._store:
+                for _o, info in self._store.all_entries():
+                    rid = int(info.get("room_id") or 0)
+                    if rid:
+                        want.add(rid)
+        except Exception:  # noqa: BLE001
+            pass
+
+        async def enrich(room: dict) -> None:
+            rid = int(room.get("roomId") or 0)
+            if not rid or (want and rid not in want):
+                return
+            anchor = room.setdefault("anchor", {})
+            try:
+                d = await client.get_room_info(rid)
+            except Exception:  # noqa: BLE001
+                return
+            if not d:
+                return
+            # 直播间封面（用户设置的那张，不是主播头像）
+            cover = str(d.get("user_cover") or d.get("cover_from_user") or "")
+            if cover:
+                anchor["cover"] = cover
+            # 直播分区
+            parent = str(d.get("parent_area_name") or "").strip()
+            area = str(d.get("area_name") or "").strip()
+            anchor["parentArea"] = parent
+            anchor["area"] = area
+            # 开播时间（B 站返回 "2026-11-28 15:00:13"）
+            lt = str(d.get("live_time") or "").strip()
+            if lt and lt != "0000-00-00 00:00:00":
+                try:
+                    import datetime as _dt
+
+                    anchor["liveStart"] = int(
+                        _dt.datetime.strptime(lt, "%Y-%m-%d %H:%M:%S").timestamp() * 1000
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+        await asyncio.gather(*[enrich(r) for r in rooms if isinstance(r, dict)])
+        return rooms
+
+    async def _send_subscription_message(
+        self, origin: str, text: str, cover, at_all: bool
+    ) -> None:
+        """给 LiveNotifier 用：把开播/下播通知发到群里。
+
+        ⚠️ 必须是**图文同一条消息**：
+           之前拆成「先发文字、再发图片」两条，用户看到的是两个气泡，
+           而需求是「一张封面图 + 下面一段文字」合成一条。
+
+           QQ 官方 API 的做法：
+             ① post_group_file(file_type=1, url=封面) → 拿到 file_info
+             ② post_group_message(msg_type=7, media={file_info}, content=文字)
+           msg_type=7 就是「富媒体 + 文案」的混合消息。
+
+        配置项 xl_notify_cover（是否推送封面图）：
+           True  → 封面图 + 文案一起发（msg_type=7）
+           False → 只发文字（msg_type=0），连上传都跳过，省一次请求
+
+        拿不到封面 / 上传失败时，退回纯文字，保证通知不丢。
+        """
+        if not text:
+            return
+        body = text
+        if at_all:
+            body = "@全体成员 " + text
+
+        gid = self._group_openid(origin)
+        if not gid:
+            logger.warning(f"[bili_live] 无法解析 group_openid: {origin}")
+            raise RuntimeError("群 id 无效")
+
+        # 封面图开关（每次实时读配置，改完不用重启）
+        # 注意：bytes（动态卡片图）不受这个开关影响 —— 它是推送的主体
+        push_cover = bool(self._cfg("xl_notify_cover", True))
+        if not push_cover and isinstance(cover, str):
+            cover = ""
+
+        try:
+            platform = self.context.get_platform_inst(
+                _find_qq_platform_id(self.context)
+            )
+            api = getattr(getattr(platform, "client", None), "api", None)
+        except Exception:  # noqa: BLE001
+            api = None
+
+        if api is None:
+            # 没有平台适配器 → 退回通用通道
+            await self.context.send_message(origin, [Plain(body)])
+            return
+
+        # ── ① 有封面就先上传，争取图文合并 ──
+        # cover 可以是：
+        #   str   → 网络图片 URL（开播/下播通知）
+        #   bytes → 本地 PNG（动态卡片图）
+        #
+        # ⚠️ botpy 的 post_group_file(url=...) 只认真实 http URL，
+        #    塞 data URI 会报「上传URL错误」。
+        #    本地图必须走 file_data(base64)，也就是 QQ 官方 API 的
+        #    /v2/groups/{openid}/files + {"file_data": "..."}，
+        #    AstrBot 内部传本地图就是这么做的。
+        file_info = ""
+        has_cover = bool(cover) and (
+            isinstance(cover, (bytes, bytearray)) or str(cover).startswith("http")
+        )
+        if has_cover:
+            try:
+                import base64 as _b64
+
+                if isinstance(cover, (bytes, bytearray)):
+                    # 本地图片：base64 走 file_data
+                    _b64data = _b64.b64encode(bytes(cover)).decode("ascii")
+                    from botpy.http import Route
+
+                    _route = Route(
+                        "POST",
+                        "/v2/groups/{group_openid}/files",
+                        group_openid=gid,
+                    )
+                    media = await api._http.request(
+                        _route,
+                        json={
+                            "file_data": _b64data,
+                            "file_type": 1,
+                            "srv_send_msg": False,
+                            "group_openid": gid,
+                        },
+                    )
+                else:
+                    media = await api.post_group_file(
+                        group_openid=gid,
+                        file_type=1,      # 1 = 图片
+                        url=str(cover),
+                    )
+                if isinstance(media, dict):
+                    file_info = str(media.get("file_info") or "")
+                else:
+                    file_info = str(getattr(media, "file_info", "") or "")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[bili_live] 封面上传失败，改发纯文字: {e}")
+
+        # ── ② 发消息（图文一条）──
+        try:
+            if file_info:
+                await api.post_group_message(
+                    group_openid=gid,
+                    msg_type=7,
+                    content=body,
+                    media={"file_info": file_info},
+                )
+                logger.info(f"[bili_live] 图文通知已发送 group={gid[:16]}…")
+            else:
+                await api.post_group_message(
+                    group_openid=gid,
+                    msg_type=0,
+                    content=body,
+                )
+                logger.info(f"[bili_live] 文字通知已发送 group={gid[:16]}…")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[bili_live] 通知发送失败 group={gid[:16]}…: {e}")
+            raise
+
+    # ───────── 命令 ─────────
 
     @filter.command("查直播")
     async def cmd_live(self, event: AstrMessageEvent):
@@ -644,7 +1424,7 @@ class BiliLiveInfoPlugin(Star):
             yield event.plain_result(
                 f"ℹ️ 房间 {room_id} {who}尚未被汐汐监听，无法提供统计数据。\n\n"
                 f"如需弹幕 / 礼物 / SC / 舰长 等实时统计，请先发：\n"
-                f"/订阅直播 {room_id}\n\n"
+                f"/添加监听 {room_id}\n\n"
                 "订阅后汐汐会自动连接该直播间，之后就能查了。"
             )
             return
@@ -672,18 +1452,21 @@ class BiliLiveInfoPlugin(Star):
                 f"观众 {snap.users}"
             )
 
-    @filter.command("订阅列表")
+    @filter.command("监听列表")
     async def cmd_sub_list(self, event: AstrMessageEvent):
-        """查看已订阅（已监听）的主播列表，渲染成图片。
+        """查看已被汐汐监听的主播列表，渲染成图片。
 
         用法：
-            /订阅列表
+            /监听列表
+
+        注意：这是「汐汐在监听谁」，不是「本群订阅了哪些开播通知」。
+        查本群订阅用 /订阅列表。
         """
         client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
         try:
             rooms = await client.get_rooms()
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] 查订阅列表失败: {exc}")
+            logger.warning(f"[bili_live] 查监听列表失败: {exc}")
             yield event.plain_result("⚠️ 查询失败，请确认汐汐工具箱正在运行。")
             return
 
@@ -691,9 +1474,9 @@ class BiliLiveInfoPlugin(Star):
             yield event.plain_result(
                 "📋 当前还没有订阅任何主播。\n\n"
                 "发送以下命令可以添加：\n"
-                "  /订阅直播 <房间号>\n"
-                "  /订阅直播 <主播名字>\n"
-                "  /订阅直播 <主播UID>"
+                "  /添加监听 <房间号>\n"
+                "  /添加监听 <主播名字>\n"
+                "  /添加监听 <主播UID>"
             )
             return
 
@@ -724,9 +1507,18 @@ class BiliLiveInfoPlugin(Star):
         # 按「在播优先、人气降序」排
         items.sort(key=lambda x: (not x["live"], -x["online"]))
 
-        # 并发下载头像（最多 12 个，避免太慢）
+        # 并发下载头像
+        # ─────────────────────────────────────────────
+        # ⚠️ 之前限制 `[:12]`，17 个主播只下了前 12 个 ——
+        #    items 是按「在播优先→人气降序」排的，
+        #    所以被砍掉的正好全是最下面的未开播主播，
+        #    表现就是「未开播的那几个没头像」。
+        #
+        # 现在全量下载。头像是几十 KB 的小图，
+        # 并发拉 20 个也就一秒内，没必要省这点流量。
+        # 仍加个合理上限（50）防极端情况打爆。
         avatars = {}
-        face_list = [(it["roomId"], it["face"]) for it in items if it.get("face")][:12]
+        face_list = [(it["roomId"], it["face"]) for it in items if it.get("face")][:50]
         if face_list:
             async def _one(rid, url):
                 try:
@@ -743,7 +1535,7 @@ class BiliLiveInfoPlugin(Star):
                 [Image.fromBase64(base64.b64encode(png).decode("ascii"))]
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] 订阅列表渲染失败: {exc}", exc_info=True)
+            logger.warning(f"[bili_live] 监听列表渲染失败: {exc}", exc_info=True)
             # 渲染失败退回文字
             living = [x for x in items if x["live"]]
             offline = [x for x in items if not x["live"]]
@@ -759,22 +1551,25 @@ class BiliLiveInfoPlugin(Star):
                     lines.append(f"  · {it['uname']}（{it['roomId']}）")
             yield event.plain_result("\n".join(lines).strip())
 
-    @filter.command("订阅直播")
+    @filter.command("添加监听")
     async def cmd_subscribe(self, event: AstrMessageEvent):
         """把主播添加进汐汐工具箱的监听列表。
 
+        ⚠️ 这只让汐汐开始采集数据，**不会推送任何消息**。
+           要开播/下播通知请用 /B站订阅。
+
         用法：
-            /订阅直播 6154037
-            /订阅直播 Asaki大人
-            /订阅直播 194484313
+            /添加监听 6154037
+            /添加监听 Asaki大人
+            /添加监听 194484313
         """
         body = self._strip_cmd(event.message_str)
         if not body:
             yield event.plain_result(
                 "用法：\n"
-                "  /订阅直播 <房间号>    例：/订阅直播 6154037\n"
-                "  /订阅直播 <主播名字>  例：/订阅直播 Asaki大人\n"
-                "  /订阅直播 <主播UID>   例：/订阅直播 194484313\n\n"
+                "  /添加监听 <房间号>    例：/添加监听 6154037\n"
+                "  /添加监听 <主播名字>  例：/添加监听 Asaki大人\n"
+                "  /添加监听 <主播UID>   例：/添加监听 194484313\n\n"
                 "添加后汐汐会持续监听该主播，/查直播 才有实时数据。"
             )
             return
@@ -824,234 +1619,653 @@ class BiliLiveInfoPlugin(Star):
             f"/查直播 {room_id}"
         )
 
-    # ───────── 监听转发 ─────────
+    @filter.command("查盲盒")
+    async def cmd_blindbox(self, event: AstrMessageEvent):
+        """查询直播间近七天的盲盒记录。
 
-    def _group_id_of(self, event: AstrMessageEvent) -> str:
-        """
-        从事件里取群 openid；私聊返回空串（转发只支持群）。
+        用法：
+            /查盲盒 6154037            房间号
+            /查盲盒 Asaki大人          主播名字（自动搜索）
+            /查盲盒 194484313          主播 UID
+            /查盲盒 6154037 7452713    再加一个 uid，只看这个用户
 
-        QQ 官方机器人的群标识是加密的 group_openid，
-        这里把几个可能的来源都打出来，方便排查「发错群」的问题。
+        参数支持：
+            --days N   改天数（默认 7，最大 30）
+            --top N    列几个用户（默认 5）
         """
-        cand = {}
+        raw = (event.message_str or "").strip()
+        # 去掉命令前缀，取剩余参数
+        if raw.startswith("/"):
+            body = raw.split(None, 1)[1] if " " in raw else ""
+        elif " " in raw:
+            body = raw.split(None, 1)[1]
+        else:
+            body = ""
+        body = body.strip()
+
+        # ── 解析选项 ──
+        days = 7
+        top_n = 5
+        parts = body.split()
+        rest = []
+        i = 0
+        while i < len(parts):
+            t = parts[i]
+            if t in ("--days", "-d") and i + 1 < len(parts):
+                try:
+                    days = max(1, min(int(parts[i + 1]), 30))
+                except (TypeError, ValueError):
+                    pass
+                i += 2
+                continue
+            if t in ("--top", "-t") and i + 1 < len(parts):
+                try:
+                    top_n = max(1, min(int(parts[i + 1]), 20))
+                except (TypeError, ValueError):
+                    pass
+                i += 2
+                continue
+            rest.append(t)
+            i += 1
+        body = " ".join(rest).strip()
+
+        if not body:
+            yield event.plain_result(
+                "用法：/查盲盒 <房间号|主播名字|主播UID> [用户uid]\n"
+                "示例：\n"
+                "  /查盲盒 6154037\n"
+                "  /查盲盒 Asaki大人\n"
+                "  /查盲盒 6154037 7452713    （只看某个用户）\n"
+                "  /查盲盒 6154037 --days 3"
+            )
+            return
+
+        # ── 分离「目标」和「用户uid」──
+        target = body
+        want_uid = 0
+        if " " in body:
+            head, tail = body.rsplit(None, 1)
+            if tail.isdigit() and len(tail) <= 12:
+                target = head.strip()
+                want_uid = int(tail)
+
+        client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+
         try:
-            cand["get_group_id"] = event.get_group_id() if hasattr(event, "get_group_id") else ""
+            room_id, anchor_name = await self._resolve_target(client, target)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[bili_live] 查盲盒 解析目标失败: {exc}")
+            yield event.plain_result(f"❌ 解析「{target}」失败，请换房间号试试。")
+            return
+
+        if not room_id:
+            yield event.plain_result(
+                f"❌ 找不到「{target}」对应的直播间。\n"
+                "可以填房间号（如 6154037）、主播名字，或主播 UID。"
+            )
+            return
+
+        try:
+            data = await client.get_db_blindbox(room_id, days=days, uid=want_uid, limit=500)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[bili_live] 查盲盒 查询失败: {exc}")
+            yield event.plain_result("❌ 查询失败，数据库服务可能没开。")
+            return
+
+        summary = data.get("summary") or {}
+        records = data.get("list") or []
+        cnt = int(summary.get("count") or 0)
+        cost = float(summary.get("cost") or 0)
+        value = float(summary.get("value") or 0)
+        profit = float(summary.get("profit") or 0)
+        users = summary.get("users") or []
+
+        title = anchor_name or f"房间 {room_id}"
+        head = f"🎁 {title} · 近 {days} 天盲盒"
+
+        # 明细模式：从记录里取被查用户的名字（拿不到就用 uid）
+        detail_name = ""
+        if want_uid:
+            for r in records:
+                if int(r.get("uid") or 0) == want_uid:
+                    detail_name = str(r.get("uname") or "") or f"UID {want_uid}"
+                    break
+            if not detail_name:
+                detail_name = f"UID {want_uid}"
+
+        if not cnt:
+            yield event.plain_result(
+                f"{head}\n\n"
+                "这段时间没有盲盒记录。\n"
+                "（只统计汐汐工具箱已接入的直播间）"
+            )
+            return
+
+        # ── 优先渲染成图片 ──
+        # 渲染失败（缺字体 / PIL 异常）就退回文字版，保证功能不挂
+        if records:
+            try:
+                png = render_blindbox_board(
+                    title=title,
+                    days=days,
+                    summary=summary,
+                    records=records,
+                    detail_user=detail_name,
+                    scale=2,
+                )
+                yield event.chain_result(
+                    [Image.fromBase64(base64.b64encode(png).decode("ascii"))]
+                )
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[bili_live] 盲盒图渲染失败: {exc}", exc_info=True)
+                # 掉到下面的文字版
+
+        # ── 汇总行 ──
+        arrow = "📈" if profit > 0 else ("📉" if profit < 0 else "➖")
+        lines = [
+            head,
+            "",
+            f"次数　{cnt} 次",
+            f"花费　{cost:.2f} 元",
+            f"价值　{value:.2f} 元",
+            f"盈亏　{arrow} {profit:+.2f} 元",
+        ]
+
+        # ── 用户榜 ──
+        if users:
+            lines.append("")
+            if want_uid:
+                lines.append("开盒明细：")
+                for r in records[:15]:
+                    t = self._fmt_time(r.get("ts"))
+                    box = r.get("boxName") or "盲盒"
+                    gift = r.get("giftName") or "?"
+                    c = float(r.get("cost") or 0)
+                    v = float(r.get("value") or 0)
+                    p = float(r.get("profit") or 0)
+                    lines.append(f"  {t} {box} → {gift}　{c:.2f}→{v:.2f}　{p:+.2f}")
+                if len(records) > 15:
+                    lines.append(f"  …… 还有 {len(records) - 15} 条")
+            else:
+                lines.append(f"开得最多（前 {top_n}）：")
+                for idx, u in enumerate(users[:top_n], 1):
+                    nm = u.get("uname") or "?"
+                    c2 = int(u.get("count") or 0)
+                    p2 = float(u.get("profit") or 0)
+                    # 码掉过长的名字，避免刷屏
+                    if len(nm) > 12:
+                        nm = nm[:11] + "…"
+                    lines.append(f"  {idx}. {nm}　{c2} 次　{p2:+.2f} 元")
+
+        yield event.plain_result("\n".join(lines))
+
+    @staticmethod
+    def _fmt_time(ts) -> str:
+        """时间戳 → MM-DD HH:MM。"""
+        try:
+            n = int(ts or 0)
+            if n <= 0:
+                return "--"
+            # 毫秒 → 秒
+            if n > 1e11:
+                n = n // 1000
+            from datetime import datetime
+
+            return datetime.fromtimestamp(n).strftime("%m-%d %H:%M")
+        except (TypeError, ValueError, OSError):
+            return "--"
+
+    # ───────── B站订阅（开播 / 下播通知）─────────
+
+    @filter.command("B站订阅")
+    async def cmd_live_subscribe(self, event: AstrMessageEvent):
+        """订阅主播的开播 / 下播通知。
+
+        用法：
+            /B站订阅 194484313          主播 UID
+            /B站订阅 6154037            房间号（自动换成 UID）
+            /B站订阅 194484313 at_all   开播时 @全体成员
+
+        和 /添加监听 的区别：
+            /添加监听  → 只让汐汐采集数据，不推送
+            /B站订阅  → 开播/下播时往本群推通知
+        """
+        try:
+            body = self._strip_cmd(event.message_str)
+            args = body.split()
+            if not args:
+                yield event.plain_result(
+                    "用法：\n"
+                    "  /B站订阅 <主播UID>      例：/B站订阅 194484313\n"
+                    "  /B站订阅 <房间号>       例：/B站订阅 6154037\n"
+                    "  /B站订阅 <UID> at_all   开播时@全体成员\n\n"
+                    "订阅后开播和下播都会在本群推送通知。\n"
+                    "查本群订阅：/订阅列表\n"
+                    "取消订阅：/取消订阅 <UID|房间号>"
+                )
+                return
+
+            raw = args[0].strip()
+            if not raw.isdigit():
+                yield event.plain_result("❌ 请填主播 UID 或直播间号（纯数字）")
+                return
+
+            if self._store is None:
+                yield event.plain_result("❌ 订阅功能未初始化，请联系管理员重启插件")
+                return
+
+            at_all = any(a.lower() == "at_all" for a in args[1:])
+            origin = event.unified_msg_origin
+
+            client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+            uid, info = await self._resolve_uid_or_room(client, raw)
+            if not uid:
+                yield event.plain_result(
+                    f"❌ 找不到 {raw} 对应的直播间。\n"
+                    "可以填主播 UID（个人空间上的数字）或直播间号。"
+                )
+                return
+
+            if self._store.has(origin, uid):
+                old = self._store.get(origin, uid) or {}
+                yield event.plain_result(
+                    f"❌ 本群已订阅 {old.get('uname') or uid}(UID:{uid})，无需重复订阅\n"
+                    "查本群订阅：/订阅列表"
+                )
+                return
+
+            room_id = int(info.get("room_id") or 0)
+            uname = str(info.get("uname") or "")
+            live_now = int(info.get("live_status") or 0)
+
+            # 顺手把它加进汐汐的监听列表 —— 不加的话检测不到状态
+            # 注意 add_room 返回 (成功?, 错误信息)，不抛异常
+            try:
+                ok, err = await client.add_room(room_id)
+                if not ok:
+                    logger.info(f"[bili_live] 添加监听 {room_id} 未成功: {err}")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[bili_live] 自动添加监听失败 {room_id}: {e}")
+
+            self._store.add(
+                origin, uid, uname, room_id,
+                added_by=event.get_sender_name(),
+                at_all=at_all,
+                last_live=live_now,
+                face=str(info.get("face") or ""),
+            )
+
+            lines = [
+                f"✅ 已订阅 {uname or uid}",
+                f"　UID：{uid}",
+                f"　房间：https://live.bilibili.com/{room_id}" if room_id else "",
+                "",
+                "开播和下播时都会在本群推送通知。",
+            ]
+            if at_all:
+                lines.append("（开播通知会 @全体成员）")
+            if live_now:
+                lines.extend(["", "⚠️ 该主播当前正在直播，下次开播才会推送。"])
+            yield event.plain_result("\n".join([x for x in lines if x is not None]))
+
         except Exception as e:  # noqa: BLE001
-            cand["get_group_id"] = f"<err {e}>"
+            logger.error(f"[bili_live] B站订阅失败: {e}", exc_info=True)
+            yield event.plain_result("❌ 订阅失败，请稍后重试")
+
+    @filter.command("取消订阅")
+    async def cmd_live_unsubscribe(self, event: AstrMessageEvent):
+        """取消主播的开播 / 下播通知。
+
+        用法：
+            /取消订阅 194484313    主播 UID
+            /取消订阅 6154037      房间号
+        """
         try:
-            cand["message_obj.group_id"] = getattr(event.message_obj, "group_id", "")
-        except Exception:  # noqa: BLE001
-            pass
+            body = self._strip_cmd(event.message_str)
+            args = body.split()
+            if not args:
+                yield event.plain_result(
+                    "用法：\n"
+                    "  /取消订阅 <主播UID>   例：/取消订阅 194484313\n"
+                    "  /取消订阅 <房间号>    例：/取消订阅 6154037\n\n"
+                    "查本群订阅：/订阅列表"
+                )
+                return
+
+            if self._store is None:
+                yield event.plain_result("❌ 订阅功能未初始化，请联系管理员重启插件")
+                return
+
+            raw = args[0].strip()
+            if not raw.isdigit():
+                yield event.plain_result("❌ 请填主播 UID 或直播间号（纯数字）")
+                return
+
+            origin = event.unified_msg_origin
+
+            # ① 先按 UID 直接找（不用请求网络）
+            target = raw if self._store.has(origin, raw) else ""
+            nm = ""
+            if target:
+                nm = str((self._store.get(origin, target) or {}).get("uname") or target)
+            else:
+                # ② 再按房间号找
+                hit = self._store.find_by_room(origin, int(raw))
+                if hit:
+                    target = str(hit.get("uid") or "")
+                    nm = str(hit.get("uname") or target)
+
+            if not target:
+                yield event.plain_result(
+                    f"❌ 本群没有订阅 {raw}\n查本群订阅：/订阅列表"
+                )
+                return
+
+            self._store.remove(origin, target)
+            yield event.plain_result(f"✅ 已取消订阅 {nm}(UID:{target})")
+
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[bili_live] 取消订阅失败: {e}", exc_info=True)
+            yield event.plain_result("❌ 操作失败，请稍后重试")
+
+    @filter.command("订阅列表")
+    async def cmd_live_sub_list(self, event: AstrMessageEvent):
+        """查看本群订阅了哪些主播（开播 / 下播通知）。
+
+        用法：
+            /订阅列表
+
+        注意：这是「本群订阅了谁」。
+        查汐汐在监听谁用 /监听列表。
+        """
+        if self._store is None:
+            yield event.plain_result("❌ 订阅功能未初始化，请联系管理员重启插件")
+            return
+
+        origin = event.unified_msg_origin
+        items = list((self._store.group_map(origin) or {}).values())
+
+        if not items:
+            yield event.plain_result(
+                "本群还没有订阅任何主播。\n\n"
+                "订阅开播/下播通知：/B站订阅 <UID|房间号>\n"
+                "例：/B站订阅 6154037"
+            )
+            return
+
+        # 拉一次房间状态，标出谁在播
+        live_map: dict[str, int] = {}
         try:
-            cand["unified_msg_origin"] = getattr(event, "unified_msg_origin", "")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            cand["session_id"] = getattr(event.message_obj, "session_id", "")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            cand["self_id"] = getattr(event.message_obj, "self_id", "")
+            client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+            rooms = await client.get_rooms()
+            for r in (rooms or []):
+                if not isinstance(r, dict):
+                    continue
+                a = r.get("anchor") or {}
+                u = str(a.get("uid") or "")
+                if u:
+                    live_map[u] = int(a.get("liveStatus") or 0)
         except Exception:  # noqa: BLE001
             pass
 
-        logger.info(f"[bili_live] 群标识候选: {cand}")
+        live_n = sum(1 for it in items if live_map.get(str(it.get("uid") or "")) == 1)
+        lines = [
+            f"📋 本群订阅了 {len(items)} 个主播"
+            + (f"（{live_n} 个正在直播）" if live_n else ""),
+            "",
+        ]
+        for i, it in enumerate(items, 1):
+            uid = str(it.get("uid") or "")
+            nm = str(it.get("uname") or uid or "未知")
+            rid = int(it.get("room_id") or 0)
+            on = live_map.get(uid) == 1
+            mark = "🔴" if on else "⚪"
+            extra = "　@全体" if it.get("at_all") else ""
+            lines.append(f"  {i}. {mark} {nm}（UID {uid}，房间 {rid}）{extra}")
 
-        gid = cand.get("get_group_id") or cand.get("message_obj.group_id") or ""
-        if not gid:
-            # 退化：从 unified_msg_origin 里剥（格式 platform:GroupMessage:xxx）
-            u = str(cand.get("unified_msg_origin") or "")
-            if ":GroupMessage:" in u:
-                gid = u.split(":GroupMessage:", 1)[1]
-        return str(gid or "")
+        lines.extend([
+            "",
+            "取消订阅：/取消订阅 <UID|房间号>",
+            "添加订阅：/B站订阅 <UID|房间号>",
+        ])
+        yield event.plain_result("\n".join(lines))
+
+    async def _resolve_uid_or_room(self, client: XixiClient, raw: str) -> tuple[str, dict]:
+        """把「UID 或 房间号」统一解析成 (uid, 房间信息)。
+
+        ⚠️ 必须先按房间号查、再按 UID 查：
+           B 站 get_status_info_by_uids 对任意数字都可能返回数据，
+           实测输入「22637261」（嘉然的房间号）当 UID 查，
+           会命中一个叫 hrdcbuub 的无关用户、房间号还是 3187980。
+           而 room/v1/Room/get_info 是精确查找，房间号不存在时
+           code 非 0，不会误命中。
+
+        Returns:
+            (uid, {"uname","room_id","live_status","title"})；失败返回 ("", {})
+        """
+        raw = str(raw or "").strip()
+        if not raw.isdigit():
+            return "", {}
+
+        # ① 先按「房间号」精确查（get_room_info 返回 B 站原始 data）
+        #    注意：get_info 不返回 uname/face，要用 get_master_brief_by_uid 补
+        try:
+            d = await client.get_room_info(int(raw))
+            if d:
+                real_uid = str(d.get("uid") or "")
+                rid = int(d.get("room_id") or d.get("roomid") or 0)
+                if real_uid and rid:
+                    uname = ""
+                    face = ""
+                    # 一次请求同时拿昵称 + 头像
+                    try:
+                        brief = await client.get_master_brief_by_uid(int(real_uid))
+                        uname = str(brief.get("uname") or "")
+                        face = str(brief.get("face") or "")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # 头像兜底：从汐汐的房间列表里找（主播被监听时更稳）
+                    if not face:
+                        try:
+                            for r in (await client.get_rooms()) or []:
+                                if int(r.get("roomId") or 0) != rid:
+                                    continue
+                                face = str((r.get("anchor") or {}).get("face") or "")
+                                break
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return real_uid, {
+                        "uid": real_uid,
+                        "room_id": rid,
+                        "uname": uname,
+                        "title": str(d.get("title") or ""),
+                        "live_status": int(d.get("live_status") or 0),
+                        "face": face,
+                    }
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[bili_live] 房间号查询失败 {raw}: {e}")
+
+        # ② 再按「UID」查（getRoomInfoOld，不会误命中）
+        #    ⚠️ 这个接口返回的是 liveStatus（驼峰），不是 live_status，
+        #       之前只取 live_status 导致订阅时 last_live 永远是 0，
+        #       主播明明在播也被记成「未播」，下一轮轮询就误推开播通知。
+        #       反过来若残留 last_live=1 而实际已下播，就误推下播通知。
+        try:
+            d2 = await client.get_room_by_uid(int(raw))
+            if d2 and int(d2.get("room_id") or 0) > 0:
+                # 昵称可能拿不到（B 站接口差异），有房间号就算解析成功
+                if not d2.get("uname"):
+                    d2["uname"] = f"UID {raw}"
+                # 统一出 live_status 字段（兼容驼峰/下划线两种写法）
+                if "live_status" not in d2:
+                    d2["live_status"] = int(
+                        d2.get("liveStatus")
+                        if d2.get("liveStatus") is not None
+                        else (d2.get("live_status") or 0)
+                    )
+                rid2 = int(d2.get("room_id") or 0)
+                if not d2.get("face"):
+                    try:
+                        for r in (await client.get_rooms()) or []:
+                            if int(r.get("roomId") or 0) != rid2:
+                                continue
+                            d2["face"] = str((r.get("anchor") or {}).get("face") or "")
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not d2.get("face"):
+                    try:
+                        face = await client.get_face_by_uid(int(raw))
+                        if face:
+                            d2["face"] = face
+                    except Exception:  # noqa: BLE001
+                        pass
+                return raw, d2
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[bili_live] UID 查询失败 {raw}: {e}")
+
+        return "", {}
+
+    # ───────── 监听转发（礼物/SC/盲盒/上舰 → 群）─────────
 
     @filter.command("添加监听转发")
-    async def cmd_add_relay(self, event: AstrMessageEvent):
-        """添加直播间监听，并把礼物/SC/盲盒/上舰 事件转发到这个群。
+    async def cmd_relay_add(self, event: AstrMessageEvent):
+        """把某个直播间的事件转发到本群。
 
         用法：
             /添加监听转发 6154037
-            /添加监听转发 Asaki大人
-            /添加监听转发 194484313
         """
-        gid = self._group_id_of(event)
-        if not gid:
-            yield event.plain_result("❌ 这个指令只能在群里用（转发目标是当前群）。")
-            return
-
-        if not getattr(self, "relay", None):
-            yield event.plain_result("❌ 转发模块未启用，请先检查插件配置和日志。")
-            return
-
-        body = self._strip_cmd(event.message_str)
-        if not body:
-            yield event.plain_result(
-                "用法：\n"
-                "  /添加监听转发 <房间号>    例：/添加监听转发 6154037\n"
-                "  /添加监听转发 <主播名字>  例：/添加监听转发 Asaki大人\n"
-                "  /添加监听转发 <主播UID>   例：/添加监听转发 194484313\n\n"
-                "效果：把该直播间的 礼物 / 醒目留言 / 盲盒 / 上舰 实时转发到本群。\n"
-                "如果汐汐还没监听这个房间，会自动加进去。"
-            )
-            return
-
-        client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
-        room_id, display = await self._resolve_target(client, body)
-        if not room_id:
-            yield event.plain_result(
-                f"❌ 没能定位到「{body}」对应的直播间。\n"
-                "请确认名字/房间号/UID 是否正确。"
-            )
-            return
-
-        # ① 确保汐汐在监听这个房间（没监听就加上）
-        added = False
         try:
-            rooms = await client.get_rooms()
-            tracked = {int(r.get("roomId") or 0) for r in rooms if isinstance(r, dict)}
-            if room_id not in tracked:
-                ok, err = await client.add_room(room_id, alias=display or "")
-                if ok:
-                    added = True
-                else:
-                    yield event.plain_result(
-                        f"⚠️ 定位到了「{display or room_id}」，但加进汐汐监听失败：{err}\n"
-                        "转发规则仍然会保存，等汐汐恢复后自动生效。"
-                    )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[bili_live] 检查监听列表失败: {exc}")
+            body = self._strip_cmd(event.message_str)
+            if not body or not body.strip().isdigit():
+                yield event.plain_result(
+                    "用法：/添加监听转发 <房间号>\n例：/添加监听转发 6154037"
+                )
+                return
+            if not self.relay:
+                yield event.plain_result("❌ 监听转发未启用（配置项 xl_relay_enabled）")
+                return
 
-        # ② 保存转发规则
-        # 新规则默认用全局门槛（0 = 不限制），之后可以在管理页面单独调
-        ok_rule = self.relay.add_rule(
-            gid, room_id, alias=display or "", min_price=self.relay_gift_min,
-        )
-        if not ok_rule:
+            room_id = int(body.strip())
+            group = self._event_group_id(event)
+            if not group:
+                yield event.plain_result("❌ 拿不到当前群号，请在群里使用")
+                return
+
+            ok = self.relay.add_rule(group, room_id)
+            if not ok:
+                yield event.plain_result(f"❌ 本群已经在转发房间 {room_id} 了")
+                return
+
+            # 顺手加进汐汐监听列表，否则没有事件来源
+            try:
+                client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+                await client.add_room(room_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[bili_live] 添加监听失败 {room_id}: {e}")
+
             yield event.plain_result(
-                f"ℹ️ 本群已经在转发「{display or f'房间 {room_id}'}」（{room_id}）了。"
+                f"✅ 已添加监听转发：房间 {room_id} → 本群\n"
+                "礼物 / 醒目留言 / 盲盒 / 上舰 会实时推送。"
             )
-            return
-
-        lines = [
-            f"✅ 已开启转发：{display or f'房间 {room_id}'}（{room_id}）→ 本群",
-            "",
-            "转发内容：",
-            "  · 礼物        [礼物] 昵称(uid)投喂了1个xxx(¥0.1)",
-            "  · 醒目留言    [醒目留言] 昵称(uid)说: ...(¥30)",
-            "  · 盲盒        [盲盒] 昵称(uid)投喂了1个xxx，开出 xxx(¥5.2)",
-            "  · 上舰        [上舰] 昵称(uid)成为了舰长",
-        ]
-        if added:
-            lines.append("")
-            lines.append(f"（已自动把该房间加入汐汐监听，正在连接…）")
-        lines += [
-            "",
-            f"停止转发：/撤销监听转发 {room_id}",
-            "查看全部：/监听转发列表",
-        ]
-        yield event.plain_result("\n".join(lines))
-
-    @filter.command("测试转发")
-    async def cmd_test_relay(self, event: AstrMessageEvent):
-        """往当前群发一条测试消息，确认转发链路是否通。"""
-        gid = self._group_id_of(event)
-        if not gid:
-            yield event.plain_result("❌ 这个指令只能在群里用。")
-            return
-
-        if not getattr(self, "relay", None):
-            yield event.plain_result("❌ 转发模块未启用。")
-            return
-
-        text = "[测试] 如果你看到这条消息，说明主动推送正常"
-        try:
-            ok = await self._relay_send(gid, text)
-        except Exception as exc:  # noqa: BLE001
-            yield event.plain_result(f"❌ 发送异常：{exc}")
-            return
-
-        if ok:
-            yield event.plain_result(
-                f"✅ 已调用发送接口（群 {gid[:16]}…）\n"
-                "如果群里看不到这条测试消息，说明是 QQ 平台侧的限制。"
-            )
-        else:
-            yield event.plain_result("❌ 发送接口返回失败，看日志里的具体错误。")
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[bili_live] 添加监听转发失败: {e}", exc_info=True)
+            yield event.plain_result("❌ 操作失败，请稍后重试")
 
     @filter.command("撤销监听转发")
-    async def cmd_del_relay(self, event: AstrMessageEvent):
-        """停止把某个直播间的事件转发到这个群。
+    async def cmd_relay_remove(self, event: AstrMessageEvent):
+        """取消某个直播间到本群的事件转发。
 
         用法：
             /撤销监听转发 6154037
         """
-        gid = self._group_id_of(event)
-        if not gid:
-            yield event.plain_result("❌ 这个指令只能在群里用。")
-            return
+        try:
+            body = self._strip_cmd(event.message_str)
+            if not body or not body.strip().isdigit():
+                yield event.plain_result(
+                    "用法：/撤销监听转发 <房间号>\n例：/撤销监听转发 6154037"
+                )
+                return
+            if not self.relay:
+                yield event.plain_result("❌ 监听转发未启用")
+                return
 
-        if not getattr(self, "relay", None):
-            yield event.plain_result("❌ 转发模块未启用。")
-            return
+            room_id = int(body.strip())
+            group = self._event_group_id(event)
+            if not group:
+                yield event.plain_result("❌ 拿不到当前群号，请在群里使用")
+                return
 
-        body = self._strip_cmd(event.message_str)
-        if not body:
-            yield event.plain_result(
-                "用法：\n"
-                "  /撤销监听转发 <房间号>    例：/撤销监听转发 6154037\n\n"
-                "只停止转发，直播间仍然在汐汐的监听列表里。\n"
-                "想彻底取消监听：/订阅列表 里看房间号后到工具箱里移除。"
-            )
-            return
+            ok = self.relay.remove_rule(group, room_id)
+            if not ok:
+                yield event.plain_result(f"❌ 本群没有转发房间 {room_id}")
+                return
+            yield event.plain_result(f"✅ 已撤销监听转发：房间 {room_id}")
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[bili_live] 撤销监听转发失败: {e}", exc_info=True)
+            yield event.plain_result("❌ 操作失败，请稍后重试")
 
-        client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
-        room_id, display = await self._resolve_target(client, body)
-        if not room_id:
-            yield event.plain_result(f"❌ 没能定位到「{body}」对应的直播间。")
-            return
+    @staticmethod
+    def _group_openid(group_id: str) -> str:
+        """从各种形态的 group_id 里提取真正的 group_openid。
 
-        if not self.relay.remove_rule(gid, room_id):
-            yield event.plain_result(
-                f"ℹ️ 本群本来就没有转发「{display or f'房间 {room_id}'}」（{room_id}）。"
-            )
-            return
+        ⚠️ 这是踩过的坑：
+           AstrBot 的 qq_official 群会话 id 形如：
+               <机器人ID>_<群openid>
+           例如：
+               84CE3133947756FCEA6EE89BA9FC2441_A13C979D1EE90713E3F294C903761CED
+               ↑ 机器人自己的 ID（不是群）      ↑ 真正的群 openid
 
-        yield event.plain_result(
-            f"✅ 已停止转发「{display or f'房间 {room_id}'}」（{room_id}）到本群。\n\n"
-            "该直播间仍在汐汐监听列表里（/查直播 还能用）。"
-        )
+           之前只剥掉了 "qqbot:GroupMessage:" 前缀，
+           把 `84CE..._A13C...` 整段当成 group_openid 发出去，
+           QQ 官方 API 直接报「请求Query参数group_id无效」。
 
-    @filter.command("监听转发列表")
-    async def cmd_relay_list(self, event: AstrMessageEvent):
-        """查看当前群里都转发哪些直播间。"""
-        gid = self._group_id_of(event)
-        if not getattr(self, "relay", None):
-            yield event.plain_result("❌ 转发模块未启用。")
-            return
+           所以必须取**最后一个下划线之后**的部分。
 
-        rules = self.relay.list_rules(gid if gid else None)
-        if not rules:
-            where = "本群" if gid else "任何群"
-            yield event.plain_result(
-                f"📋 {where}还没有配置监听转发。\n\n"
-                "添加：/添加监听转发 <房间号>\n"
-                "例：  /添加监听转发 6154037"
-            )
-            return
+        Args:
+            group_id: 可能是
+                · 纯 openid：A13C979D1EE90713E3F294C903761CED
+                · unified_msg_origin：qqbot:GroupMessage:84CE..._A13C...
+                · 已带下划线的会话 id：84CE..._A13C...
 
-        lines = [f"📋 当前转发规则（{len(rules)} 条）：", ""]
-        for r in rules:
-            rid = r.get("roomId")
-            alias = str(r.get("alias") or "").strip()
-            name = alias or f"房间 {rid}"
-            grp = r.get("group")
-            grp_txt = "" if gid else f"  → 群 {grp}"
-            lines.append(f"  · {name}（{rid}）{grp_txt}")
-        lines += [
-            "",
-            "移除：/撤销监听转发 <房间号>",
-        ]
-        yield event.plain_result("\n".join(lines))
+        Returns:
+            32 位左右的群 openid；解析不出来返回原值
+        """
+        s = str(group_id or "").strip()
+        if not s:
+            return ""
+        # 去掉 platform:type: 前缀
+        if ":" in s:
+            s = s.rsplit(":", 1)[-1]
+        # 去掉 "<机器人ID>_" 前缀，只留群 openid
+        if "_" in s:
+            s = s.rsplit("_", 1)[-1]
+        return s
+
+    @staticmethod
+    def _event_group_id(event: AstrMessageEvent) -> str:
+        """从事件里取「群会话 id」用于转发规则。
+
+        RelayForwarder 的规则 key 是群维度，发送时也按这个 ID 发。
+
+        注意这里返回的是**完整的 unified_msg_origin**
+        （形如 qqbot:GroupMessage:84CE..._A13C...），
+        因为：
+          · 规则里存的 group 字段就是这个完整串（历史数据如此）
+          · 真正发消息时用 _group_openid() 转成纯 openid
+        """
+        try:
+            origin = str(event.unified_msg_origin or "")
+            if origin:
+                return origin
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            gid = str(event.get_group_id() or "")
+            return gid
+        except Exception:  # noqa: BLE001
+            return ""
 
     @filter.command("查成分")
     async def cmd_profile(self, event: AstrMessageEvent):
@@ -1060,7 +2274,14 @@ class BiliLiveInfoPlugin(Star):
             "「查成分」功能开发中。\n"
             "目前可用：\n"
             "  /查直播 <房间号|名字|UID>\n"
-            "  /订阅直播 <房间号|名字|UID>"
+            "  /查盲盒 <房间号|名字|UID> [用户uid]\n"
+            "  /添加监听 <房间号|名字|UID>\n"
+            "  /监听列表\n"
+            "  /B站订阅 <UID|房间号>   开播/下播通知\n"
+            "  /订阅列表               查本群订阅\n"
+            "  /取消订阅 <UID|房间号>\n"
+            "  /添加监听转发 <房间号>   把直播事件推本群\n"
+            "  /撤销监听转发 <房间号>"
         )
 
     # ───────── 工具 ─────────
