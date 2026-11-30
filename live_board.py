@@ -1901,3 +1901,169 @@ def render_blindbox_board(
     out = io.BytesIO()
     img.save(out, format="PNG", optimize=True)
     return out.getvalue()
+
+
+def render_live_records(
+    *,
+    uname: str,
+    room_id: int,
+    records: list | None = None,
+    total: int = 0,
+    width: int = 760,
+    scale: int = 2,
+) -> bytes:
+    """渲染「直播记录」图片。
+
+    版式
+    ────
+      ┌──────────────────────────────────────────────────┐
+      │ 米汀Nagisa                            房间 31368705│
+      │ 共 10 场 · 累计 38 小时 14 分 · 平均每场 3 小时 49 分│
+      ├──────────────────────────────────────────────────┤
+      │ ● 2026-11-30 08:31 - 2026-11-30 11:15  2小时43分钟  早安一会儿 │
+      │ ● 2026-11-29 23:55 - 2026-11-30 01:37  1小时42分钟  ...      │
+      └──────────────────────────────────────────────────┘
+
+    Args:
+        uname:   主播名
+        room_id: 房间号
+        records: 场次列表，每项含 startText/endText/duration/durationText/title/live
+        total:   总场次（records 被截断时用）
+        width:   逻辑宽度
+        scale:   DPR
+
+    Returns:
+        PNG bytes
+    """
+    S = scale
+
+    def P(v: float) -> int:
+        return int(round(v * S))
+
+    def tw(txt: str, f: Any) -> int:
+        try:
+            return int(d.textlength(txt, font=f))
+        except Exception:  # noqa: BLE001
+            return P(len(str(txt)) * 10)
+
+    records = [r for r in (records or []) if isinstance(r, dict)]
+    n = len(records)
+
+    head_h = 76
+    stat_h = 34
+    row_h = 46
+    foot_h = 28
+    empty_h = 60
+
+    body_h = (n * row_h) if n else empty_h
+    H = PAD + head_h + stat_h + body_h + foot_h + PAD
+
+    W = int(width)
+    Wp, Hp = P(W), P(H)
+    img = Image.new("RGB", (Wp, Hp), BG)
+    d = ImageDraw.Draw(img, "RGBA")
+
+    x = P(PAD)
+    w = P(W - PAD * 2)
+    y = P(PAD)
+
+    # ── 头部：主播名 + 房间号 ──
+    d.text((x, y + P(6)), str(uname or f"房间 {room_id}"),
+           font=_font(P(19), True), fill=INK)
+    rid_txt = f"房间 {int(room_id)}"
+    d.text((x + w - tw(rid_txt, _font(P(11))), y + P(14)),
+           rid_txt, font=_font(P(11)), fill=SUB)
+    y += P(head_h)
+
+    # ── 统计行 ──
+    total_ms = 0
+    valid = 0
+    for r in records:
+        try:
+            dur = int(r.get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0
+        if dur > 0:
+            total_ms += dur
+            valid += 1
+
+    def _hm(ms: int) -> str:
+        if ms <= 0:
+            return "—"
+        m = ms / 60000.0
+        h = int(m // 60)
+        mi = int(m % 60)
+        if h:
+            return f"{h} 小时 {mi} 分"
+        return f"{mi} 分钟"
+
+    shown_n = max(n, int(total) or 0)
+    bits = [f"共 {shown_n} 场"]
+    if valid:
+        bits.append(f"累计 {_hm(total_ms)}")
+        bits.append(f"平均每场 {_hm(int(total_ms / valid))}")
+    d.text((x, y - P(2)), " · ".join(bits), font=_font(P(11)), fill=SUB)
+
+    d.line((x, y + P(stat_h - 10), x + w, y + P(stat_h - 10)), fill=LINE, width=max(1, P(1)))
+    y += P(stat_h)
+
+    # ── 记录行 ──
+    if not records:
+        d.text((x, y + P(20)), "还没有直播记录", font=_font(P(13)), fill=SUB)
+    else:
+        time_f = _font(P(11), True)
+        dur_f = _font(P(11))
+        title_f = _font(P(11))
+
+        for i, r in enumerate(records):
+            ry = y + i * P(row_h)
+            is_live = bool(r.get("live")) and i == 0
+
+            # 左侧圆点
+            cy = ry + P(row_h // 2)
+            dr = P(4)
+            d.ellipse((x + P(2), cy - dr, x + P(2) + dr * 2, cy + dr),
+                      fill=RED if is_live else GRAY)
+
+            c1 = x + P(18)
+            # 开播 - 关播
+            start_txt = str(r.get("startText") or "—")
+            end_txt = "进行中" if is_live else str(r.get("endText") or "").strip() or "—"
+            rng = f"{start_txt} - {end_txt}"
+            d.text((c1, ry + P(8)), rng, font=time_f, fill=INK)
+
+            # 时长
+            c2 = c1 + P(250)
+            if is_live:
+                dtxt, dcol = "直播中", RED
+            else:
+                dtxt = str(r.get("durationText") or _hm(int(r.get("duration") or 0)))
+                dcol = SUB
+            d.text((c2, ry + P(8)), dtxt, font=dur_f, fill=dcol)
+
+            # 标题
+            c3 = c2 + P(104)
+            title = str(r.get("title") or "").strip()
+            if title:
+                max_w = x + w - c3
+                s = title
+                while s and tw(s + "…", title_f) > max_w:
+                    s = s[:-1]
+                if s != title:
+                    s = (s + "…") if s else "…"
+                d.text((c3, ry + P(8)), s, font=title_f, fill=SUB)
+
+            # 行分隔
+            if i < len(records) - 1:
+                ly = ry + P(row_h)
+                d.line((c1, ly, x + w, ly), fill=GRID, width=max(1, P(1)))
+
+    y += P(body_h)
+
+    # ── 页脚 ──
+    d.text((x, y + P(4)), "数据来源：汐汐工具箱 · 仅统计已监听的场次",
+           font=_font(P(9)), fill=GRAY)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
