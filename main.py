@@ -1992,7 +1992,9 @@ class BiliLiveInfoPlugin(Star):
                 uname=uname,
                 room_id=rid,
                 records=records,
-                total=int((data or {}).get("total") or 0),
+                # 单房间接口字段名是 count（all=1 的总览接口才叫 total）
+                total=int((data or {}).get("count")
+                          or (data or {}).get("total") or 0),
                 avatar_data=avatar,
                 uid=int(target.get("uid") or 0),
                 live_now=bool(target.get("live")),
