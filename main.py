@@ -1293,8 +1293,8 @@ class BiliLiveInfoPlugin(Star):
                 "  /查直播 <房间号>        例：/查直播 6154037\n"
                 "  /查直播 <主播名字>      例：/查直播 Asaki大人\n"
                 "  /查直播 --name <名字>   强制按名字搜索\n\n"
-                "说明：只支持房间号和主播名字，不支持 UID\n"
-                "  （UID 与房间号都是数字，混用会查错人）"
+                "说明：房间号和 UID 都支持，系统会自动识别\n"
+                "  （先按房间号精确查，查不到再按 UID 查）"
             )
             return
 
@@ -1342,25 +1342,65 @@ class BiliLiveInfoPlugin(Star):
         room_id = 0
         display = ""
 
-        # ── 情况 1：纯数字 → 只当房间号 ──
-        # 房间类指令严格只认「房间号」和「主播名字」，不认 UID。
-        # （UID 与房间号都是纯数字，混用会查错人；查 UID 请用 /B站订阅 体系）
+        # ── 情况 1：纯数字 → 房间号 / UID 自动识别 ──
+        # 优先当房间号（已监听列表命中最快），否则先精确查房间号，
+        # 房间号不存在时再按 UID 查。顺序不能反：UID 接口对任意数字
+        # 都可能返回数据，会把房间号误解析成别人的 UID。
         if body.isdigit():
             n = int(body)
             if force_name:
                 yield event.plain_result("--name 后面需要跟主播名字，不是数字")
                 return
+
             if force_uid:
-                yield event.plain_result(
-                    "⚠️ /查直播 不再支持 --uid 参数。\n\n"
-                    "本指令只认「房间号」和「主播名字」：\n"
-                    "  /查直播 6154037       房间号\n"
-                    "  /查直播 Asaki大人     主播名字\n\n"
-                    "需要按 UID 查询请用：/B站订阅 <UID>"
-                )
-                return
-            room_id = n
-            display = f"房间 {n}"
+                # --uid：强制按 UID 解析
+                rid = tracked_uids.get(n, 0)
+                if not rid:
+                    try:
+                        d2 = await client.get_room_by_uid(n)
+                        if d2:
+                            rid = int(d2.get("room_id") or 0)
+                    except Exception:  # noqa: BLE001
+                        rid = 0
+                if not rid:
+                    yield event.plain_result(
+                        f"❌ UID {n} 没有对应的直播间。\n\n"
+                        "确认一下 UID 是否正确，或者去掉 --uid 让系统自动识别。"
+                    )
+                    return
+                room_id = rid
+                display = f"UID {n}"
+            else:
+                # 无前缀：先房间号（已监听 → 精确查），再 UID
+                if n in tracked_rooms:
+                    room_id = n
+                    display = f"房间 {n}"
+                else:
+                    # ① 精确查房间号
+                    try:
+                        d = await client.get_room_info(n)
+                        if d:
+                            c_uid = str(d.get("uid") or "")
+                            c_rid = int(d.get("room_id") or d.get("roomid") or 0)
+                            if c_uid and c_rid:
+                                room_id = c_rid
+                                display = f"房间 {n}"
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                    # ② 房间号查不到 → 按 UID 查
+                    if not room_id:
+                        rid = tracked_uids.get(n, 0)
+                        if not rid:
+                            try:
+                                d2 = await client.get_room_by_uid(n)
+                                if d2:
+                                    rid = int(d2.get("room_id") or 0)
+                            except Exception:  # noqa: BLE001
+                                rid = 0
+                        if rid:
+                            room_id = rid
+                            display = f"UID {n}"
 
         # ── 情况 2：名字 ──
         else:
