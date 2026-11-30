@@ -373,14 +373,15 @@ class BiliLiveInfoPlugin(Star):
                 if not self.relay:
                     return {"success": False, "message": "监听转发未启用"}
 
-                # 解析主播（UID 或房间号）
+                # 解析主播（房间体系：只认房间号或主播名字，不认 UID）
                 client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
-                uid, info = await self._resolve_uid_or_room(client, raw)
-                if not uid:
-                    return {"success": False, "message": f"找不到 {raw} 对应的直播间"}
-
-                room_id = int(info.get("room_id") or 0)
-                uname = str(info.get("uname") or "")
+                room_id, uname = await self._resolve_target(client, raw)
+                if not room_id:
+                    hint = "（注意：数字按房间号处理，不认 UID）" if raw.isdigit() else ""
+                    return {
+                        "success": False,
+                        "message": f"找不到「{raw}」对应的直播间{hint}，只支持房间号或主播名字",
+                    }
                 gid = self._group_openid(gid_full)
 
                 ok = self.relay.add_rule(gid_full, room_id, alias=uname)
@@ -591,10 +592,11 @@ class BiliLiveInfoPlugin(Star):
                 if self._store is None:
                     return {"success": False, "message": "订阅功能未初始化"}
 
+                # 解析主播（订阅体系：只认 UID 或主播名字，不认房间号）
                 client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
-                uid, info = await self._resolve_uid_or_room(client, raw)
+                uid, info, err = await self._resolve_by_uid_or_name(client, raw)
                 if not uid:
-                    return {"success": False, "message": f"找不到 {raw} 对应的直播间"}
+                    return {"success": False, "message": err or f"找不到「{raw}」对应的主播"}
 
                 room_id = int(info.get("room_id") or 0)
                 uname = str(info.get("uname") or "")
@@ -1293,8 +1295,8 @@ class BiliLiveInfoPlugin(Star):
                 "  /查直播 <房间号>        例：/查直播 6154037\n"
                 "  /查直播 <主播名字>      例：/查直播 Asaki大人\n"
                 "  /查直播 --name <名字>   强制按名字搜索\n\n"
-                "说明：房间号和 UID 都支持，系统会自动识别\n"
-                "  （先按房间号精确查，查不到再按 UID 查）"
+                "说明：只支持房间号和主播名字，不支持 UID\n"
+                "  （UID 与房间号都是数字，混用会查错人）"
             )
             return
 
@@ -1342,65 +1344,25 @@ class BiliLiveInfoPlugin(Star):
         room_id = 0
         display = ""
 
-        # ── 情况 1：纯数字 → 房间号 / UID 自动识别 ──
-        # 优先当房间号（已监听列表命中最快），否则先精确查房间号，
-        # 房间号不存在时再按 UID 查。顺序不能反：UID 接口对任意数字
-        # 都可能返回数据，会把房间号误解析成别人的 UID。
+        # ── 情况 1：纯数字 → 只当房间号 ──
+        # 房间类指令严格只认「房间号」和「主播名字」，不认 UID。
+        # （UID 与房间号都是纯数字，混用会查错人；查 UID 请用 /B站订阅 体系）
         if body.isdigit():
             n = int(body)
             if force_name:
                 yield event.plain_result("--name 后面需要跟主播名字，不是数字")
                 return
-
             if force_uid:
-                # --uid：强制按 UID 解析
-                rid = tracked_uids.get(n, 0)
-                if not rid:
-                    try:
-                        d2 = await client.get_room_by_uid(n)
-                        if d2:
-                            rid = int(d2.get("room_id") or 0)
-                    except Exception:  # noqa: BLE001
-                        rid = 0
-                if not rid:
-                    yield event.plain_result(
-                        f"❌ UID {n} 没有对应的直播间。\n\n"
-                        "确认一下 UID 是否正确，或者去掉 --uid 让系统自动识别。"
-                    )
-                    return
-                room_id = rid
-                display = f"UID {n}"
-            else:
-                # 无前缀：先房间号（已监听 → 精确查），再 UID
-                if n in tracked_rooms:
-                    room_id = n
-                    display = f"房间 {n}"
-                else:
-                    # ① 精确查房间号
-                    try:
-                        d = await client.get_room_info(n)
-                        if d:
-                            c_uid = str(d.get("uid") or "")
-                            c_rid = int(d.get("room_id") or d.get("roomid") or 0)
-                            if c_uid and c_rid:
-                                room_id = c_rid
-                                display = f"房间 {n}"
-                    except Exception:  # noqa: BLE001
-                        pass
-
-                    # ② 房间号查不到 → 按 UID 查
-                    if not room_id:
-                        rid = tracked_uids.get(n, 0)
-                        if not rid:
-                            try:
-                                d2 = await client.get_room_by_uid(n)
-                                if d2:
-                                    rid = int(d2.get("room_id") or 0)
-                            except Exception:  # noqa: BLE001
-                                rid = 0
-                        if rid:
-                            room_id = rid
-                            display = f"UID {n}"
+                yield event.plain_result(
+                    "⚠️ /查直播 不再支持 --uid 参数。\n\n"
+                    "本指令只认「房间号」和「主播名字」：\n"
+                    "  /查直播 6154037       房间号\n"
+                    "  /查直播 Asaki大人     主播名字\n\n"
+                    "需要按 UID 查询请用：/B站订阅 <UID>"
+                )
+                return
+            room_id = n
+            display = f"房间 {n}"
 
         # ── 情况 2：名字 ──
         else:
@@ -2563,11 +2525,9 @@ class BiliLiveInfoPlugin(Star):
 
         用法：
             /添加监听转发 6154037        房间号
-            /添加监听转发 194484313      UID
             /添加监听转发 Asaki大人      主播名字
 
-        房间号和 UID 都是纯数字，系统会先按房间号精确查，
-        查不到再按 UID 查，两种都能用。
+        ⚠️ 不接受 UID，理由同 /查直播：数字按房间号处理。
         """
         try:
             body = (self._strip_cmd(event.message_str) or "").strip()
@@ -2575,22 +2535,27 @@ class BiliLiveInfoPlugin(Star):
                 yield event.plain_result(
                     "用法：\n"
                     "  /添加监听转发 <房间号>    例：/添加监听转发 6154037\n"
-                    "  /添加监听转发 <UID>       例：/添加监听转发 194484313\n"
-                      "  /添加监听转发 <主播名字>  例：/添加监听转发 Asaki大人\n\n"
-                    "说明：房间号和 UID 都支持，系统会自动识别"
+                    "  /添加监听转发 <主播名字>  例：/添加监听转发 Asaki大人\n\n"
+                    "说明：只支持房间号和主播名字，不支持 UID"
                 )
                 return
             if not self.relay:
                 yield event.plain_result("❌ 监听转发未启用（配置项 xl_relay_enabled）")
                 return
 
-            # 房间号 / UID / 主播名字 → 统一解析成房间号
+            # 房间号 或 主播名字 → 统一解析成房间号
             client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
             room_id, _alias = await self._resolve_target(client, body)
             if not room_id:
+                hint = (
+                    "⚠️ 纯数字按**房间号**处理，不是 UID。\n"
+                    "如果填的是 UID，请改用主播名字。\n\n"
+                    if body.isdigit() else ""
+                )
                 yield event.plain_result(
                     f"❌ 找不到「{body}」对应的直播间。\n\n"
-                    "支持：房间号 / UID / 主播名字"
+                    + hint +
+                    "只支持：房间号 或 主播名字。"
                 )
                 return
             group = self._event_group_id(event)
@@ -2631,20 +2596,26 @@ class BiliLiveInfoPlugin(Star):
                     "用法：\n"
                     "  /撤销监听转发 <房间号>    例：/撤销监听转发 6154037\n"
                     "  /撤销监听转发 <主播名字>  例：/撤销监听转发 Asaki大人\n\n"
-                    "说明：房间号和 UID 都支持，系统会自动识别"
+                    "说明：只支持房间号和主播名字，不支持 UID"
                 )
                 return
             if not self.relay:
                 yield event.plain_result("❌ 监听转发未启用")
                 return
 
-            # 房间号 / UID / 主播名字 → 统一解析成房间号
+            # 房间号 或 主播名字 → 统一解析成房间号
             client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
             room_id, _alias = await self._resolve_target(client, body)
             if not room_id:
+                hint = (
+                    "⚠️ 纯数字按**房间号**处理，不是 UID。\n"
+                    "如果填的是 UID，请改用主播名字。\n\n"
+                    if body.isdigit() else ""
+                )
                 yield event.plain_result(
                     f"❌ 找不到「{body}」对应的直播间。\n\n"
-                    "支持：房间号 / UID / 主播名字"
+                    + hint +
+                    "只支持：房间号 或 主播名字。"
                 )
                 return
 
@@ -2765,49 +2736,35 @@ class BiliLiveInfoPlugin(Star):
         return raw
 
     async def _resolve_target(self, client: XixiClient, body: str) -> tuple[int, str]:
-        """把「房间号」「UID」或「主播名字」解析成 (room_id, 显示名)。
+        """把「房间号」或「主播名字」解析成 (room_id, 显示名)。
 
-        ✅ 支持三种输入（2026-11-30 二次修正）
+        ⚠️ 不接受 UID（2026-11-30 统一）
         ─────────────────────────────────────────────
-        UID 和房间号都是纯数字，无法从输入本身区分，因此按以下顺序尝试：
+        房间号和 UID 都是纯数字，无法从输入区分。
+        早期实现「数字先当房间号、查不到再当 UID」，
+        会把真人 UID 误解析成别人的房间。
 
-          ① 非数字          → 主播名字（本地查找 → B站搜索）
-          ② 纯数字，在已监听列表里 → 直接当房间号（最快）
-          ③ 纯数字，不在列表 → 先按房间号精确查（get_room_info）
-                              查不到再按 UID 查（get_room_by_uid）
+        现在按指令体系严格分开：
+          · 房间类指令（/查直播 /添加监听 /查盲盒 /查直播记录）
+              纯数字 = 房间号；非数字 = 主播名字
+          · 订阅类指令（/B站订阅 /取消订阅）
+              纯数字 = UID；非数字 = 主播名字
 
-        ⚠️ 顺序不能反：B 站 get_status_info_by_uids 对任意数字都可能返回
-           数据，实测输入嘉然的房间号 22637261 当 UID 查会命中无关用户
-           hrdcbuub（房间号 3187980）。而 get_room_info 是精确查找，
-           房间号不存在时 code 非 0，不会误命中。
+        纯数字若不是已监听房间号，直接报错并提示改用 UID 类指令。
         """
-        body = body.strip()
-        if not body:
-            return 0, ""
-
-        rooms = None
-        try:
-            rooms = await client.get_rooms()
-        except Exception:  # noqa: BLE001
-            rooms = []
+        rooms = await client.get_rooms()
         tracked_rooms = {
             int(r.get("roomId") or 0) for r in rooms if isinstance(r, dict)
         }
 
-        # ── ① 非数字：当主播名字 ──
-        if not body.isdigit():
-            rid, uname = await client.find_local_by_name(body)
-            if rid:
-                return rid, uname or body
-            rid2, uname2, _uid2 = await client.search_anchor_by_name(body)
-            if rid2:
-                return rid2, uname2 or body
-            return 0, ""
+        body = body.strip()
 
-        n = int(body)
-
-        # ── ② 已在监听列表：直接当房间号 ──
-        if n in tracked_rooms:
+        # ── 纯数字：只当房间号 ──
+        if body.isdigit():
+            n = int(body)
+            if n not in tracked_rooms:
+                # 不在已监听列表 → 明确报错，不做 UID 兜底
+                return 0, ""
             name = ""
             try:
                 name = await self._peek_anchor_name(client, n, rooms)
@@ -2815,34 +2772,13 @@ class BiliLiveInfoPlugin(Star):
                 name = ""
             return n, name
 
-        # ── ③ 先按房间号精确查 ──
-        try:
-            d = await client.get_room_info(n)
-            if d:
-                real_uid = str(d.get("uid") or "")
-                rid = int(d.get("room_id") or d.get("roomid") or 0)
-                if real_uid and rid:
-                    name = ""
-                    try:
-                        brief = await client.get_master_brief_by_uid(int(real_uid))
-                        name = str(brief.get("uname") or "")
-                    except Exception:  # noqa: BLE001
-                        name = ""
-                    return rid, name
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[bili_live] 房间号查询失败 {body}: {e}")
-
-        # ── ④ 再按 UID 查 ──
-        try:
-            d2 = await client.get_room_by_uid(n)
-            if d2:
-                rid = int(d2.get("room_id") or 0)
-                if rid > 0:
-                    uname = str(d2.get("uname") or "")
-                    return rid, uname or body
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[bili_live] UID 查询失败 {body}: {e}")
-
+        # ── 非数字：当主播名字 ──
+        rid, uname = await client.find_local_by_name(body)
+        if rid:
+            return rid, uname or body
+        rid2, uname2, _uid2 = await client.search_anchor_by_name(body)
+        if rid2:
+            return rid2, uname2 or body
         return 0, ""
 
     async def _peek_anchor_name(
