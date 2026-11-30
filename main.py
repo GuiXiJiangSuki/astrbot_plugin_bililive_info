@@ -21,7 +21,12 @@ from astrbot.api.message_components import Image, Plain
 from astrbot.api.star import Context, Star
 
 try:
-    from .live_board import render_blindbox_board, render_live_board, render_sub_list
+    from .live_board import (
+        render_blindbox_board,
+        render_live_board,
+        render_live_records,
+        render_sub_list,
+    )
     from .live_notify import LiveNotifier, LiveSubscriptionStore
     from .dynamic_notify import DynamicNotifier, DynamicStore
     from .relay import RelayForwarder
@@ -30,6 +35,7 @@ except ImportError:
     from live_board import (  # type: ignore
         render_blindbox_board,
         render_live_board,
+        render_live_records,
         render_sub_list,
     )
     from live_notify import LiveNotifier, LiveSubscriptionStore  # type: ignore
@@ -1815,6 +1821,163 @@ class BiliLiveInfoPlugin(Star):
             return datetime.fromtimestamp(n).strftime("%m-%d %H:%M")
         except (TypeError, ValueError, OSError):
             return "--"
+
+    # ───────── 查直播记录 ─────────
+
+    @filter.command("查直播记录")
+    async def cmd_live_records(self, event: AstrMessageEvent):
+        """查询已由汐汐工具箱添加的主播的直播记录，渲染成图片。
+
+        用法：
+            /查直播记录                 列出可查询的主播
+            /查直播记录 31368705        房间号
+            /查直播记录 米汀Nagisa      主播名字
+            /查直播记录 31368705 20     指定场次（默认 10，最多 30）
+
+        注意：只能查「汐汐工具箱已添加（监听）」的主播。
+              没添加会提示用 /添加监听 命令。
+        """
+        raw = (event.message_str or "").strip()
+        if raw.startswith("/"):
+            body = raw.split(None, 1)[1] if " " in raw else ""
+        elif " " in raw:
+            body = raw.split(None, 1)[1]
+        else:
+            body = ""
+        body = body.strip()
+
+        client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
+        try:
+            rooms = await client.get_rooms()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[bili_live] 查直播记录时拉取房间失败: {exc}")
+            yield event.plain_result("⚠️ 查询失败，请确认汐汐工具箱正在运行。")
+            return
+
+        # 只保留有房间号的条目
+        pool = []
+        for r in rooms or []:
+            if not isinstance(r, dict):
+                continue
+            try:
+                rid = int(r.get("roomId") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not rid:
+                continue
+            a = r.get("anchor") or {}
+            pool.append({
+                "roomId": rid,
+                "uname": str(a.get("uname") or r.get("uname") or f"房间 {rid}"),
+                "alias": str(r.get("alias") or ""),
+            })
+
+        # ── 没添加任何主播 ──
+        if not pool:
+            yield event.plain_result(
+                "📋 汐汐工具箱还没有添加任何主播，无法查询直播记录。\n\n"
+                "请先用以下命令添加主播：\n"
+                "  /添加监听 <房间号>     例：/添加监听 31368705\n"
+                "  /添加监听 <主播名字>   例：/添加监听 米汀Nagisa\n"
+                "  /添加监听 <主播UID>\n\n"
+                "添加后才能记录开播/下播时间，之后再用 /查直播记录 查询。"
+            )
+            return
+
+        # ── 解析尾部场次参数 ──
+        limit = 10
+        parts = body.rsplit(None, 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            n = int(parts[1])
+            if 1 <= n <= 30:
+                limit = n
+                body = parts[0].strip()
+
+        # ── 无参数：列出可查的主播 ──
+        if not body:
+            lines = [f"汐汐工具箱已添加 {len(pool)} 个主播，可查询直播记录：", ""]
+            for it in pool[:20]:
+                alias = f"（{it['alias']}）" if it["alias"] else ""
+                lines.append(f"  · {it['uname']}{alias}  房间 {it['roomId']}")
+            if len(pool) > 20:
+                lines.append(f"  … 还有 {len(pool) - 20} 个")
+            lines.append("")
+            lines.append("用法：/查直播记录 <房间号|主播名字> [场次]")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        # ── 在当前主播里匹配 ──
+        target = None
+        if body.isdigit():
+            rid = int(body)
+            for it in pool:
+                if it["roomId"] == rid:
+                    target = it
+                    break
+        if not target:
+            key = body.strip().lower()
+            # 精确匹配
+            for it in pool:
+                if it["uname"].lower() == key or it["alias"].lower() == key:
+                    target = it
+                    break
+        if not target:
+            # 模糊匹配
+            for it in pool:
+                if key in it["uname"].lower() or (it["alias"] and key in it["alias"].lower()):
+                    target = it
+                    break
+
+        if not target:
+            near = [it["uname"] for it in pool[:6]]
+            yield event.plain_result(
+                f"❌ 汐汐工具箱没有添加「{body}」这个主播，查不到直播记录。\n\n"
+                f"当前已添加：{'、'.join(near)}"
+                f"{' 等' if len(pool) > 6 else ''}\n\n"
+                f"请先添加：/添加监听 {body}\n"
+                f"或查看列表：/查直播记录"
+            )
+            return
+
+        rid = target["roomId"]
+        uname = target["uname"]
+
+        yield event.plain_result(f"正在拉取 {uname}（房间 {rid}）的直播记录…")
+
+        data = await client.get_live_log(rid, limit=limit)
+        records = (data or {}).get("list") or []
+        if not records:
+            yield event.plain_result(
+                f"ℹ️ {uname}（房间 {rid}）还没有直播记录。\n\n"
+                f"可能原因：\n"
+                f"· 汐汐刚添加该主播，还没赶上开播\n"
+                f"· 该主播近期没有开播\n\n"
+                f"开播后汐汐会记录场次，之后就能查了。"
+            )
+            return
+
+        # ── 渲染 ──
+        try:
+            png = render_live_records(
+                uname=uname,
+                room_id=rid,
+                records=records,
+                total=int((data or {}).get("total") or 0),
+            )
+            yield event.chain_result(
+                [Image.fromBase64(base64.b64encode(png).decode("ascii"))]
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[bili_live] 直播记录渲染失败: {exc}", exc_info=True)
+            # 降级纯文字
+            lines = [f"【直播记录】{uname}（房间 {rid}）"]
+            for r in records[:10]:
+                dur = "直播中" if r.get("live") else (r.get("durationText") or "—")
+                lines.append(
+                    f"{r.get('startText') or '—'} - {r.get('endText') or '—'}  "
+                    f"{dur}  {r.get('title') or ''}"
+                )
+            yield event.plain_result("\n".join(lines))
 
     # ───────── B站订阅（开播 / 下播通知）─────────
 
