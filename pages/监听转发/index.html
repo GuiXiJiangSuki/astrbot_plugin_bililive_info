@@ -258,7 +258,7 @@
     <select class="btn" id="relay-group" style="padding:7px 10px;cursor:pointer;min-width:230px">
       <option value="">（暂无群）</option>
     </select>
-    <input class="btn" id="relay-target" placeholder="主播UID 或 房间号"
+    <input class="btn" id="relay-target" placeholder="房间号 或 主播名字"
            style="width:170px;padding:7px 10px;cursor:text" />
     <button class="btn primary" id="relay-add-btn">添加转发</button>
     <span id="meta" style="font-size:11.5px;color:var(--faint)"></span>
@@ -267,7 +267,7 @@
   <div id="list"></div>
 
   <div class="foot">
-    也可以在群里发 <code>/添加监听转发 &lt;房间号&gt;</code>、<code>/撤销监听转发 &lt;房间号&gt;</code>
+    也可以在群里发 <code>/添加监听转发 &lt;房间号|名字&gt;</code>、<code>/撤销监听转发 &lt;房间号|名字&gt;</code>
   </div>
 
 
@@ -285,7 +285,7 @@
     <select class="btn" id="subs-group" style="padding:7px 10px;cursor:pointer;min-width:230px">
       <option value="">（暂无群）</option>
     </select>
-    <input class="btn" id="subs-target" placeholder="主播UID 或 房间号"
+    <input class="btn" id="subs-target" placeholder="主播UID 或 主播名字"
            style="width:170px;padding:7px 10px;cursor:text" />
     <button class="btn primary" id="subs-add">添加订阅</button>
     <span id="subs-meta" style="font-size:11.5px;color:var(--faint)"></span>
@@ -294,7 +294,7 @@
   <div id="subs-list"></div>
 
   <div class="foot">
-    也可以直接在群里发 <code>/B站订阅 &lt;UID|房间号&gt;</code>、<code>/取消订阅 &lt;UID|房间号&gt;</code>、<code>/订阅列表</code>
+    也可以直接在群里发 <code>/B站订阅 &lt;UID|名字&gt;</code>、<code>/取消订阅 &lt;UID|名字&gt;</code>、<code>/订阅列表</code>
   </div>
 
     </div>
@@ -472,7 +472,7 @@ function render() {
     box.innerHTML = `
       <div class="empty">
         <b>还没有配置任何转发</b>
-        到 QQ 群里发 <code>/添加监听转发 &lt;房间号&gt;</code> 就能开启<br />
+        到 QQ 群里发 <code>/添加监听转发 &lt;房间号|名字&gt;</code> 就能开启<br />
         例：<code>/添加监听转发 52030</code>
       </div>`;
     return;
@@ -695,8 +695,8 @@ function renderSubs() {
     box.innerHTML = `
       <div class="empty">
         <b>还没有B站订阅</b>
-        在上面的输入框填「主播UID 或 房间号」+「群 openid」，点「添加订阅」<br />
-        或者到群里发 <code>/B站订阅 &lt;UID|房间号&gt;</code>
+        在上面的输入框填「主播UID 或 主播名字」+「群 openid」，点「添加订阅」<br />
+        或者到群里发 <code>/B站订阅 &lt;UID|名字&gt;</code>
       </div>`;
     return;
   }
@@ -883,7 +883,7 @@ if (relayAddBtn) {
     const target = String(document.getElementById('relay-target').value || '').trim();
     const group = sel && sel.value ? sel.value : '';
     if (!group) return toast('请先选择一个群', 'err');
-    if (!target) return toast('请填主播 UID 或房间号', 'err');
+    if (!target) return toast('请填房间号 或 主播名字', 'err');
 
     relayAddBtn.disabled = true;
     try {
@@ -902,7 +902,7 @@ if (relayAddBtn) {
 
 onSafe('#subs-add', 'click', async () => {
   const target = String($('#subs-target').value || '').trim();
-  if (!target) return toast('请填主播 UID 或房间号', 'err');
+  if (!target) return toast('请填主播UID 或 主播名字', 'err');
 
   // 群 origin：直接用下拉框选中的群（不依赖已有订阅）
   const sel = document.getElementById('subs-group');
