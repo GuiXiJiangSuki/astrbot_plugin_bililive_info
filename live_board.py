@@ -1909,7 +1909,13 @@ def render_live_records(
     room_id: int,
     records: list | None = None,
     total: int = 0,
-    width: int = 760,
+    avatar_data: bytes | None = None,
+    uid: int = 0,
+    live_now: bool = False,
+    followers: int = 0,
+    online: int = 0,
+    area: str = "",
+    width: int = 660,
     scale: int = 2,
 ) -> bytes:
     """渲染「直播记录」图片。
@@ -1925,12 +1931,18 @@ def render_live_records(
       └──────────────────────────────────────────────────┘
 
     Args:
-        uname:   主播名
-        room_id: 房间号
-        records: 场次列表，每项含 startText/endText/duration/durationText/title/live
-        total:   总场次（records 被截断时用）
-        width:   逻辑宽度
-        scale:   DPR
+        uname:       主播名
+        room_id:     房间号
+        records:     场次列表，每项含 startText/endText/duration/durationText/title/live
+        total:       总场次（records 被截断时用）
+        avatar_data: 主播头像 PNG bytes（None 时画灰圆占位）
+        uid:         主播 UID（0 则不显示）
+        live_now:    当前是否在直播
+        followers:   粉丝数（0 则不显示）
+        online:      当前人气（0 则不显示）
+        area:        直播分区名
+        width:       逻辑宽度
+        scale:       DPR
 
     Returns:
         PNG bytes
@@ -1949,11 +1961,12 @@ def render_live_records(
     records = [r for r in (records or []) if isinstance(r, dict)]
     n = len(records)
 
-    head_h = 76
+    head_h = 84          # 头像 56 + 上下留白
     stat_h = 34
     row_h = 46
     foot_h = 28
     empty_h = 60
+    AV = 56              # 头像直径
 
     body_h = (n * row_h) if n else empty_h
     H = PAD + head_h + stat_h + body_h + foot_h + PAD
@@ -1967,12 +1980,76 @@ def render_live_records(
     w = P(W - PAD * 2)
     y = P(PAD)
 
-    # ── 头部：主播名 + 房间号 ──
-    d.text((x, y + P(6)), str(uname or f"房间 {room_id}"),
-           font=_font(P(19), True), fill=INK)
-    rid_txt = f"房间 {int(room_id)}"
-    d.text((x + w - tw(rid_txt, _font(P(11))), y + P(14)),
-           rid_txt, font=_font(P(11)), fill=SUB)
+    # ── 头部：头像 + 主播名 + 信息 ──
+    av_x = x
+    av_y = y + P(6)
+    av_drawn = False
+    if avatar_data:
+        try:
+            av = Image.open(io.BytesIO(avatar_data)).convert("RGBA")
+            aw, ah = av.size
+            side = min(aw, ah)
+            av = av.crop(((aw - side) // 2, (ah - side) // 2,
+                          (aw + side) // 2, (ah + side) // 2))
+            av = av.resize((P(AV), P(AV)), Image.LANCZOS)
+            mask = Image.new("L", (P(AV), P(AV)), 0)
+            ImageDraw.Draw(mask).ellipse([0, 0, P(AV) - 1, P(AV) - 1], fill=255)
+            img.paste(av, (av_x, av_y), mask)
+            av_drawn = True
+        except Exception:  # noqa: BLE001
+            av_drawn = False
+    if not av_drawn:
+        # 占位：取名字首字，配一个稳定的颜色
+        pal = [(232, 122, 108), (110, 160, 210), (140, 180, 120),
+               (200, 150, 90), (160, 130, 200), (100, 170, 170)]
+        c = pal[int(room_id or 0) % len(pal)]
+        d.ellipse([av_x, av_y, av_x + P(AV), av_y + P(AV)], fill=c)
+        ch = str(uname or "?")[:1]
+        if ch:
+            cf = _font(P(22), True)
+            cw = tw(ch, cf)
+            d.text((av_x + (P(AV) - cw) // 2, av_y + P(14)), ch, font=cf, fill=(255, 255, 255))
+
+    # 名字（头像右侧）
+    tx = av_x + P(AV) + P(14)
+    name_f = _font(P(18), True)
+    d.text((tx, av_y + P(2)), str(uname or f"房间 {room_id}"), font=name_f, fill=INK)
+
+    # 第二行：UID · 房间号 · 分区
+    meta_bits = []
+    if uid:
+        meta_bits.append(f"UID {int(uid)}")
+    meta_bits.append(f"房间 {int(room_id)}")
+    if area:
+        meta_bits.append(str(area))
+    d.text((tx, av_y + P(28)), "  ·  ".join(meta_bits),
+           font=_font(P(10)), fill=SUB)
+
+    # 第三行：粉丝数 / 人气
+    stat_bits_head = []
+    if followers:
+        stat_bits_head.append(f"粉丝 {_short_num_text(float(followers), str(followers))}")
+    if live_now and online:
+        stat_bits_head.append(f"人气 {_short_num_text(float(online), str(online))}")
+    if stat_bits_head:
+        d.text((tx, av_y + P(43)), "  ·  ".join(stat_bits_head),
+               font=_font(P(10)), fill=GRAY)
+
+    # 右上角：直播状态角标
+    badge = "直播中" if live_now else "未开播"
+    bf = _font(P(10), True)
+    bw = tw(badge, bf) + P(16)
+    bx = x + w - bw
+    by = av_y + P(6)
+    if live_now:
+        d.rounded_rectangle([bx, by, bx + bw, by + P(20)], radius=P(4),
+                            fill=(255, 240, 240), outline=RED)
+        d.text((bx + P(8), by + P(4)), badge, font=bf, fill=RED)
+    else:
+        d.rounded_rectangle([bx, by, bx + bw, by + P(20)], radius=P(4),
+                            fill=GRID)
+        d.text((bx + P(8), by + P(4)), badge, font=bf, fill=SUB)
+
     y += P(head_h)
 
     # ── 统计行 ──
