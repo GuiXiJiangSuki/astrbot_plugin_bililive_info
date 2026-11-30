@@ -2021,16 +2021,20 @@ class BiliLiveInfoPlugin(Star):
 
     @filter.command("B站订阅")
     async def cmd_live_subscribe(self, event: AstrMessageEvent):
-        """订阅主播的开播 / 下播通知。
+        """订阅主播的开播 / 下播 / 动态通知。
 
         用法：
             /B站订阅 194484313          主播 UID
-            /B站订阅 6154037            房间号（自动换成 UID）
+            /B站订阅 Asaki大人          主播名字
             /B站订阅 194484313 at_all   开播时 @全体成员
+
+        ⚠️ 不接受房间号：UID 和房间号都是纯数字，无法区分，
+           早期版本会把 UID 误当房间号，订阅到错误主播。
+           现在纯数字一律按 UID 处理，非数字按名字搜索。
 
         和 /添加监听 的区别：
             /添加监听  → 只让汐汐采集数据，不推送
-            /B站订阅  → 开播/下播时往本群推通知
+            /B站订阅  → 开播/下播/发动态时往本群推通知
         """
         try:
             body = self._strip_cmd(event.message_str)
@@ -2039,33 +2043,35 @@ class BiliLiveInfoPlugin(Star):
                 yield event.plain_result(
                     "用法：\n"
                     "  /B站订阅 <主播UID>      例：/B站订阅 194484313\n"
-                    "  /B站订阅 <房间号>       例：/B站订阅 6154037\n"
+                    "  /B站订阅 <主播名字>     例：/B站订阅 Asaki大人\n"
                     "  /B站订阅 <UID> at_all   开播时@全体成员\n\n"
-                    "订阅后开播和下播都会在本群推送通知。\n"
+                    "订阅后开播、下播、发动态都会在本群推送。\n"
+                    "说明：只支持 UID 和主播名字，不支持房间号\n"
+                    "  （UID 与房间号都是数字，混用会订阅错人）\n"
                     "查本群订阅：/订阅列表\n"
-                    "取消订阅：/取消订阅 <UID|房间号>"
+                    "取消订阅：/取消订阅 <UID|主播名字>"
                 )
                 return
 
-            raw = args[0].strip()
-            if not raw.isdigit():
-                yield event.plain_result("❌ 请填主播 UID 或直播间号（纯数字）")
+            # 支持名字带空格：把 at_all 之外的部分整体当目标
+            at_all = any(a.lower() == "at_all" for a in args[1:])
+            target_parts = [a for a in args if a.lower() != "at_all"]
+            raw = " ".join(target_parts).strip()
+
+            if not raw:
+                yield event.plain_result("❌ 请填主播 UID 或主播名字")
                 return
 
             if self._store is None:
                 yield event.plain_result("❌ 订阅功能未初始化，请联系管理员重启插件")
                 return
 
-            at_all = any(a.lower() == "at_all" for a in args[1:])
             origin = event.unified_msg_origin
 
             client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
-            uid, info = await self._resolve_uid_or_room(client, raw)
+            uid, info, err = await self._resolve_by_uid_or_name(client, raw)
             if not uid:
-                yield event.plain_result(
-                    f"❌ 找不到 {raw} 对应的直播间。\n"
-                    "可以填主播 UID（个人空间上的数字）或直播间号。"
-                )
+                yield event.plain_result(err or f"❌ 找不到「{raw}」对应的主播。")
                 return
 
             if self._store.has(origin, uid):
@@ -2116,20 +2122,23 @@ class BiliLiveInfoPlugin(Star):
 
     @filter.command("取消订阅")
     async def cmd_live_unsubscribe(self, event: AstrMessageEvent):
-        """取消主播的开播 / 下播通知。
+        """取消主播的开播 / 下播 / 动态通知。
 
         用法：
             /取消订阅 194484313    主播 UID
-            /取消订阅 6154037      房间号
+            /取消订阅 Asaki大人    主播名字
+
+        ⚠️ 不接受房间号，理由同 /B站订阅：UID 与房间号都是数字，无法区分。
         """
         try:
             body = self._strip_cmd(event.message_str)
-            args = body.split()
-            if not args:
+            raw = body.strip()
+            if not raw:
                 yield event.plain_result(
                     "用法：\n"
                     "  /取消订阅 <主播UID>   例：/取消订阅 194484313\n"
-                    "  /取消订阅 <房间号>    例：/取消订阅 6154037\n\n"
+                    "  /取消订阅 <主播名字>  例：/取消订阅 Asaki大人\n\n"
+                    "说明：只支持 UID 和主播名字，不支持房间号\n"
                     "查本群订阅：/订阅列表"
                 )
                 return
@@ -2138,28 +2147,33 @@ class BiliLiveInfoPlugin(Star):
                 yield event.plain_result("❌ 订阅功能未初始化，请联系管理员重启插件")
                 return
 
-            raw = args[0].strip()
-            if not raw.isdigit():
-                yield event.plain_result("❌ 请填主播 UID 或直播间号（纯数字）")
-                return
-
             origin = event.unified_msg_origin
 
-            # ① 先按 UID 直接找（不用请求网络）
+            # ① 纯数字 → 当 UID 直接找（不用请求网络）
             target = raw if self._store.has(origin, raw) else ""
             nm = ""
             if target:
                 nm = str((self._store.get(origin, target) or {}).get("uname") or target)
             else:
-                # ② 再按房间号找
-                hit = self._store.find_by_room(origin, int(raw))
-                if hit:
-                    target = str(hit.get("uid") or "")
-                    nm = str(hit.get("uname") or target)
+                # ② 非数字 → 在本群订阅里按名字匹配（精确优先，再模糊）
+                gmap = self._store.group_map(origin) or {}
+                key = raw.lower()
+                for uid_k, item in gmap.items():
+                    if str(item.get("uname") or "").lower() == key:
+                        target = str(uid_k)
+                        nm = str(item.get("uname") or target)
+                        break
+                if not target:
+                    for uid_k, item in gmap.items():
+                        if key and key in str(item.get("uname") or "").lower():
+                            target = str(uid_k)
+                            nm = str(item.get("uname") or target)
+                            break
 
             if not target:
                 yield event.plain_result(
-                    f"❌ 本群没有订阅 {raw}\n查本群订阅：/订阅列表"
+                    f"❌ 本群没有订阅「{raw}」\n"
+                    "查本群订阅：/订阅列表"
                 )
                 return
 
@@ -2231,6 +2245,167 @@ class BiliLiveInfoPlugin(Star):
             "添加订阅：/B站订阅 <UID|房间号>",
         ])
         yield event.plain_result("\n".join(lines))
+
+    async def _resolve_by_uid_or_name(
+        self, client: XixiClient, raw: str,
+    ) -> tuple[str, dict, str]:
+        """把「主播 UID」或「主播名字」解析成 (uid, 房间信息, 错误提示)。
+
+        ⚠️ 为什么不支持房间号（2026-11-30 改造）
+        ─────────────────────────────────────────────
+        UID 和房间号都是纯数字，无法从输入本身区分：
+          · 输入 194484313 是 UID
+          · 输入 6154037 是房间号
+          · 但输入 22637261 既可能是某人的 UID，也可能是嘉然的房间号
+        早期实现是「先按房间号查、再按 UID 查」，
+        结果真正的 UID 被误当成房间号，订阅到错误的主播。
+
+        现在只接受：
+          · 纯数字 → 一律当 UID（用 B 站 Master/info 校验）
+
+          · 非数字 → 当主播名字搜索
+
+        Returns:
+            (uid, {"uname","room_id","live_status","title","face"}, 错误提示)
+            失败时 uid 为空串，错误提示给用户看。
+        """
+        raw = str(raw or "").strip()
+        if not raw:
+            return "", {}, "参数为空，请填主播 UID 或主播名字"
+
+        # ── 纯数字：当 UID 处理 ──
+        if raw.isdigit():
+            uid = int(raw)
+            # 先在汐汐已监听列表里找（最快，且能确认是主播）
+            info = {}
+            try:
+                for r in (await client.get_rooms()) or []:
+                    a = r.get("anchor") or {}
+                    if int(a.get("uid") or 0) == uid:
+                        info = {
+                            "uid": str(uid),
+                            "uname": str(a.get("uname") or ""),
+                            "room_id": int(r.get("roomId") or 0),
+                            "live_status": 1 if int(a.get("liveStatus") or 0) == 1 else 0,
+                            "title": str(a.get("title") or ""),
+                            "face": str(a.get("face") or ""),
+                        }
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+
+            if info and info.get("room_id"):
+                return str(uid), info, ""
+
+            # 不在监听列表 → 用 B 站官方接口确认这个 UID 是不是主播
+            try:
+                master = await client.get_master_brief_by_uid(uid)
+            except Exception:  # noqa: BLE001
+                master = None
+            if not master or not master.get("uname"):
+                return "", {}, (
+                    f"❌ 找不到 UID {raw} 对应的主播。\n"
+                    "请确认 UID 是否正确（主播个人空间地址里的数字）。\n\n"
+                    "提示：本指令只认 UID 和主播名字，不再支持房间号。"
+                )
+
+            # 用 UID 反查房间号
+            rid = 0
+            try:
+                rid = await client.resolve_uid_to_room(uid)
+            except Exception:  # noqa: BLE001
+                rid = 0
+            if not rid:
+                return "", {}, (
+                    f"❌ UID {raw}（{master.get('uname')}）没有开通直播间，无法订阅。"
+                )
+
+            # 防呆：确认这个 UID 真的是「主播」，不是普通用户
+            # ─────────────────────────────────────────────
+            # B 站的 get_status_info_by_uids 对任意数字都可能返回一个用户，
+            # 实测把「嘉然的房间号 22637261」当 UID 查，
+            # 会命中一个叫 hrdcbuub 的无关用户（房间 3187980）。
+            #
+            # 这种事情无法从输入本身分辨，但可以事后校验：
+            # 用户输入的数字如果恰好是某个已监听房间的房间号，
+            # 说明他大概率想填房间号 → 明确提示改用 UID/名字。
+            try:
+                for r in (await client.get_rooms()) or []:
+                    if int(r.get("roomId") or 0) == uid:
+                        a = r.get("anchor") or {}
+                        return "", {}, (
+                            f"⚠️ {raw} 看起来是**房间号**，不是 UID。\n\n"
+                            f"它对应的是「{a.get('uname') or '未知'}」，"
+                            f"该主播的 UID 是 {a.get('uid')}。\n\n"
+                            "本指令只支持 UID 和主播名字。请改用：\n"
+                            f"  /B站订阅 {a.get('uid') or '<UID>'}\n"
+                            f"  /B站订阅 {a.get('uname') or '<主播名>'}"
+                        )
+            except Exception:  # noqa: BLE001
+                pass
+
+            return str(uid), {
+                "uid": str(uid),
+                "uname": str(master.get("uname") or ""),
+                "room_id": int(rid),
+                "live_status": 0,
+                "title": "",
+                "face": str(master.get("face") or ""),
+            }, ""
+
+        # ── 非数字：当主播名字处理 ──
+        name = raw
+        # 1) 先匹配汐汐已监听的
+        try:
+            for r in (await client.get_rooms()) or []:
+                a = r.get("anchor") or {}
+                uname = str(a.get("uname") or "")
+                alias = str(r.get("alias") or "")
+                if not uname:
+                    continue
+                if uname == name or alias == name or name.lower() in uname.lower():
+                    uid = int(a.get("uid") or 0)
+                    if not uid:
+                        continue
+                    return str(uid), {
+                        "uid": str(uid),
+                        "uname": uname,
+                        "room_id": int(r.get("roomId") or 0),
+                        "live_status": 1 if int(a.get("liveStatus") or 0) == 1 else 0,
+                        "title": str(a.get("title") or ""),
+                        "face": str(a.get("face") or ""),
+                    }, ""
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 2) 走 B 站搜索
+        try:
+            rid2, uname2, uid2 = await client.search_anchor_by_name(name)
+        except Exception:  # noqa: BLE001
+            rid2, uname2, uid2 = 0, "", 0
+        if rid2 and uid2:
+            face = ""
+            try:
+                brief = await client.get_master_brief_by_uid(int(uid2))
+                face = str(brief.get("face") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            return str(uid2), {
+                "uid": str(uid2),
+                "uname": uname2 or name,
+                "room_id": int(rid2),
+                "live_status": 0,
+                "title": "",
+                "face": face,
+            }, ""
+
+        return "", {}, (
+            f"❌ 没找到主播「{name}」。\n"
+            "可能原因：\n"
+            "· 名字拼写不对（注意繁简、大小写）\n"
+            "· B站搜索被限流（稍后重试）\n\n"
+            "建议改用 UID：/B站订阅 <主播UID>"
+        )
 
     async def _resolve_uid_or_room(self, client: XixiClient, raw: str) -> tuple[str, dict]:
         """把「UID 或 房间号」统一解析成 (uid, 房间信息)。
