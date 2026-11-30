@@ -1870,6 +1870,12 @@ class BiliLiveInfoPlugin(Star):
                 "roomId": rid,
                 "uname": str(a.get("uname") or r.get("uname") or f"房间 {rid}"),
                 "alias": str(r.get("alias") or ""),
+                "uid": int(r.get("uid") or a.get("uid") or 0),
+                "face": str(r.get("face") or a.get("face") or ""),
+                "live": bool(r.get("live") if r.get("live") is not None
+                             else int(a.get("liveStatus") or 0) == 1),
+                "online": int(r.get("online") or a.get("online") or 0),
+                "title": str(r.get("title") or a.get("title") or ""),
             })
 
         # ── 没添加任何主播 ──
@@ -1958,11 +1964,41 @@ class BiliLiveInfoPlugin(Star):
 
         # ── 渲染 ──
         try:
+            # 头像 + 主播信息（失败不影响出图）
+            avatar = None
+            followers = 0
+            area = ""
+            face = str(target.get("face") or "")
+            if face:
+                try:
+                    avatar = await self._fetch_bytes(face)
+                except Exception:  # noqa: BLE001
+                    avatar = None
+            # 粉丝数 / 分区：顺手查一次，失败就留空
+            try:
+                uid_v = int(target.get("uid") or 0)
+                if uid_v:
+                    followers = await client.get_followers(uid_v)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                ri = await client.get_room_info(rid)
+                if isinstance(ri, dict):
+                    area = str(ri.get("area_name") or "")
+            except Exception:  # noqa: BLE001
+                pass
+
             png = render_live_records(
                 uname=uname,
                 room_id=rid,
                 records=records,
                 total=int((data or {}).get("total") or 0),
+                avatar_data=avatar,
+                uid=int(target.get("uid") or 0),
+                live_now=bool(target.get("live")),
+                followers=followers,
+                online=int(target.get("online") or 0),
+                area=area,
             )
             yield event.chain_result(
                 [Image.fromBase64(base64.b64encode(png).decode("ascii"))]
