@@ -1627,12 +1627,15 @@ class BiliLiveInfoPlugin(Star):
         用法：
             /查盲盒 6154037            房间号
             /查盲盒 Asaki大人          主播名字（自动搜索）
-            /查盲盒 194484313          主播 UID
-            /查盲盒 6154037 7452713    再加一个 uid，只看这个用户
 
         参数支持：
-            --days N   改天数（默认 7，最大 30）
-            --top N    列几个用户（默认 5）
+            --days N      改天数（默认 7，最大 30）
+            --top N       列几个用户（默认 5）
+            --user <UID>  只看某个观众（显式参数，避免与房间号混淆）
+
+        ⚠️ 不接受主播 UID
+            房间号和 UID 都是纯数字，无法区分。
+            查某个主播请用「房间号」或「主播名字」。
         """
         raw = (event.message_str or "").strip()
         # 去掉命令前缀，取剩余参数
@@ -1647,6 +1650,7 @@ class BiliLiveInfoPlugin(Star):
         # ── 解析选项 ──
         days = 7
         top_n = 5
+        want_uid = 0          # --user 指定，0 = 全部观众
         parts = body.split()
         rest = []
         i = 0
@@ -1666,29 +1670,36 @@ class BiliLiveInfoPlugin(Star):
                     pass
                 i += 2
                 continue
+            # --user <UID>：只看某个观众（显式参数，避免和房间号位置冲突）
+            if t in ("--user", "-u") and i + 1 < len(parts):
+                try:
+                    want_uid = int(parts[i + 1])
+                except (TypeError, ValueError):
+                    want_uid = 0
+                i += 2
+                continue
             rest.append(t)
             i += 1
         body = " ".join(rest).strip()
 
         if not body:
             yield event.plain_result(
-                "用法：/查盲盒 <房间号|主播名字|主播UID> [用户uid]\n"
+                "用法：/查盲盒 <房间号|主播名字> [选项]\n"
                 "示例：\n"
                 "  /查盲盒 6154037\n"
                 "  /查盲盒 Asaki大人\n"
-                "  /查盲盒 6154037 7452713    （只看某个用户）\n"
-                "  /查盲盒 6154037 --days 3"
+                "  /查盲盒 6154037 --user 7452713   （只看某个观众）\n"
+                "  /查盲盒 6154037 --days 3\n"
+                "  /查盲盒 6154037 --days 14 --top 10\n\n"
+                "说明：只支持房间号和主播名字，不支持主播 UID"
             )
             return
 
-        # ── 分离「目标」和「用户uid」──
-        target = body
-        want_uid = 0
-        if " " in body:
-            head, tail = body.rsplit(None, 1)
-            if tail.isdigit() and len(tail) <= 12:
-                target = head.strip()
-                want_uid = int(tail)
+        # ── 目标：整个 body 就是房间号或主播名字 ──
+        # 早期实现会把末尾的数字当「观众 UID」，
+        # 但房间号本身也是数字，容易把房间号的一部分吃掉。
+        # 现在只看 --user，位置参数不再有第二含义。
+        target = body.strip()
 
         client = XixiClient(self.xixi_url, db_api_url=self.db_api_url)
 
