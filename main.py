@@ -25,6 +25,7 @@ try:
         render_blindbox_board,
         render_live_board,
         render_live_records,
+        render_live_sub_list,
         render_sub_list,
     )
     from .live_notify import LiveNotifier, LiveSubscriptionStore
@@ -36,6 +37,7 @@ except ImportError:
         render_blindbox_board,
         render_live_board,
         render_live_records,
+        render_live_sub_list,
         render_sub_list,
     )
     from live_notify import LiveNotifier, LiveSubscriptionStore  # type: ignore
@@ -1054,8 +1056,25 @@ class BiliLiveInfoPlugin(Star):
         except Exception:  # noqa: BLE001
             cookies = {}
 
+        # 底栏文字：渲染时刻 · 插件名 · 数据来源
+        # 注意时间取的是「渲染这一刻」，不是动态的发布时间
+        # （发布时间截图里 B 站自己会显示，底栏标渲染时刻便于判断新旧）
+        footer = ""
         try:
-            png = await screenshot_dynamic(dyn_id, cookies=cookies)
+            import datetime as _dt
+
+            now_txt = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+            footer = (
+                f"{now_txt} · AstrBot x astrbot_plugin_bililive_info"
+                f" · 数据来源：汐汐工具箱"
+            )
+        except Exception:  # noqa: BLE001
+            footer = "数据来源：汐汐工具箱"
+
+        try:
+            png = await screenshot_dynamic(
+                dyn_id, cookies=cookies, footer_text=footer,
+            )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[bili_live] 动态截图失败 {dyn_id}: {e}")
             return None
@@ -2253,10 +2272,62 @@ class BiliLiveInfoPlugin(Star):
             extra = "　@全体" if it.get("at_all") else ""
             lines.append(f"  {i}. {mark} {nm}（UID {uid}，房间 {rid}）{extra}")
 
+        # ── 优先渲染成图片 ──
+        # 图片能显示头像、通知开关、@全体标记，比纯文本直观
+        try:
+            avatars = {}
+            face_list = []
+            for it in items:
+                rid = int(it.get("room_id") or 0)
+                face = str(it.get("face") or "")
+                if rid and face:
+                    face_list.append((rid, face))
+            face_list = face_list[:50]
+
+            if face_list:
+                async def _one(rid, url):
+                    try:
+                        b = await self._fetch_bytes(url)
+                        if b:
+                            avatars[rid] = b
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                await asyncio.gather(*[_one(rid, u) for rid, u in face_list])
+
+            # 补齐渲染需要的字段（订阅数据里是 room_id / last_live）
+            render_items = []
+            for it in items:
+                uid = str(it.get("uid") or "")
+                render_items.append({
+                    "uid": uid,
+                    "uname": str(it.get("uname") or uid or "未知"),
+                    "room_id": int(it.get("room_id") or 0),
+                    "face": str(it.get("face") or ""),
+                    "at_all": bool(it.get("at_all")),
+                    "notify_live": int(it.get("notify_live", 1) or 0),
+                    "notify_dynamic": int(it.get("notify_dynamic", 1) or 0),
+                    "added_by": str(it.get("added_by") or ""),
+                    "added_at": int(it.get("added_at") or 0),
+                    "last_live": live_map.get(uid, int(it.get("last_live") or 0)),
+                    "live_start": int(it.get("live_start") or 0),
+                })
+
+            png = render_live_sub_list(render_items, avatars=avatars)
+            yield event.chain_result(
+                [Image.fromBase64(base64.b64encode(png).decode("ascii"))]
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"[bili_live] 订阅列表渲染失败，退回文字: {exc}", exc_info=True
+            )
+
+        # ── 渲染失败退回纯文本 ──
         lines.extend([
             "",
-            "取消订阅：/取消订阅 <UID|房间号>",
-            "添加订阅：/B站订阅 <UID|房间号>",
+            "取消订阅：/取消订阅 <UID|名字>",
+            "添加订阅：/B站订阅 <UID|名字>",
         ])
         yield event.plain_result("\n".join(lines))
 
