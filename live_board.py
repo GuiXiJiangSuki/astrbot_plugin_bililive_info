@@ -1515,8 +1515,10 @@ def render_sub_list(
         return False
 
     # ── 头部 ──
+    # 注意：本函数服务于 /监听列表（汐汐在监听谁），
+    # 标题不要写成「订阅列表」——那是 render_live_sub_list 的职责。
     total = n_live + n_off
-    d.text((x, y), "订阅列表", font=_font(P(22), bold=True), fill=INK)
+    d.text((x, y), "监听列表", font=_font(P(22), bold=True), fill=INK)
     d.text((x, y + P(30)), f"共 {total} 个主播　·　{n_live} 个正在直播",
            font=_font(P(11)), fill=SUB)
     y += P(head_h)
@@ -2139,6 +2141,197 @@ def render_live_records(
 
     # ── 页脚 ──
     d.text((x, y + P(4)), "数据来源：汐汐工具箱 · 仅统计已监听的场次",
+           font=_font(P(9)), fill=GRAY)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+def render_live_sub_list(
+    subs: list,
+    *,
+    avatars: dict | None = None,
+    width: int = TOTAL_W,
+    scale: int = 2,
+) -> bytes:
+    """渲染「订阅列表」图片（/订阅列表 命令用）。
+
+    和 render_sub_list 的区别
+    ─────────────────────────
+    render_sub_list 渲染的是「汐汐在监听谁」，字段少、只按开播状态分区。
+    本函数渲染的是「本群订阅了谁」，数据来自 live_subscriptions.json，
+    多出这些信息：
+
+      at_all          开播时是否 @全体成员
+      notify_live     是否推送开播/下播
+      notify_dynamic  是否推送动态
+      added_by        谁订阅的
+      added_at        订阅时间（毫秒时间戳）
+      live_start      本次开播时间（毫秒时间戳）
+
+    subs 每项：
+      {"uid","uname","room_id","face","at_all","notify_live",
+       "notify_dynamic","added_by","added_at","last_live","live_start"}
+    avatars: {room_id: bytes} 预先下载好的头像
+    """
+    S = scale
+
+    def P(v: float) -> int:
+        return int(round(v * S))
+
+    rows = [s for s in (subs or []) if isinstance(s, dict)]
+    living = [r for r in rows if int(r.get("last_live") or 0) == 1]
+    offline = [r for r in rows if int(r.get("last_live") or 0) != 1]
+
+    head_h = 74
+    row_h = 52          # 每行高度（两行文字 + 头像）
+    sect_h = 34
+
+    H = head_h
+    if living:
+        H += sect_h + len(living) * row_h
+    if offline:
+        H += sect_h + len(offline) * row_h
+    H = int(H + 46)
+
+    img = Image.new("RGB", (P(width), P(H)), BG)
+    d = ImageDraw.Draw(img)
+
+    x = P(28)
+    y = P(26)
+    w = P(width) - x * 2
+
+    AV = P(36)          # 头像直径
+    TX = AV + P(12)     # 文字起始偏移
+
+    def _paste_avatar(room_id: int, ax: int, ay: int, size: int, uname: str) -> bool:
+        """贴头像；没有就画彩色占位圆 + 首字。"""
+        data = (avatars or {}).get(room_id)
+        if data:
+            try:
+                av = Image.open(io.BytesIO(data)).convert("RGB")
+                aw, ah = av.size
+                side = min(aw, ah)
+                av = av.crop(((aw - side) // 2, (ah - side) // 2,
+                              (aw + side) // 2, (ah + side) // 2))
+                av = av.resize((size, size), Image.LANCZOS)
+                mask = Image.new("L", (size, size), 0)
+                ImageDraw.Draw(mask).ellipse([0, 0, size - 1, size - 1], fill=255)
+                img.paste(av, (ax, ay), mask)
+                return True
+            except Exception:  # noqa: BLE001
+                pass
+        pal = [(232, 122, 108), (110, 160, 210), (140, 180, 120),
+               (200, 150, 90), (160, 130, 200), (100, 170, 170)]
+        c = pal[room_id % len(pal)] if room_id else pal[0]
+        d.ellipse([ax, ay, ax + size, ay + size], fill=c)
+        ch = str(uname or "")[:1]
+        if ch:
+            fz = _font(int(size * 0.5))
+            cw2 = _tl(d, ch, fz)
+            bb = d.textbbox((0, 0), ch, font=fz)
+            chh = bb[3] - bb[1]
+            d.text((ax + (cw2 and (size - cw2) / 2), ay + (size - chh) / 2 - bb[1]),
+                   ch, font=fz, fill=(255, 255, 255))
+        return False
+
+    # ── 头部 ──
+    total = len(rows)
+    d.text((x, y), "订阅列表", font=_font(P(22), bold=True), fill=INK)
+    d.text((x, y + P(30)),
+           f"本群共订阅 {total} 个主播　·　{len(living)} 个正在直播",
+           font=_font(P(11)), fill=SUB)
+    y += P(head_h)
+    d.line([(x, y - P(10)), (x + w, y - P(10))], fill=LINE, width=P(1))
+
+    f_nm = _font(P(12), bold=True)
+    f_md = _font(P(10))
+    f_tag = _font(P(9))
+
+    def _draw_row(r: dict, yy: int, is_live: bool) -> None:
+        room_id = int(r.get("room_id") or 0)
+        uname = str(r.get("uname") or "?")
+        uid = str(r.get("uid") or "")
+
+        _paste_avatar(room_id, x, yy + P(4), AV, uname)
+
+        cx = x + TX
+
+        # ── 第一行：状态点 + 主播名 + 开关标签 ──
+        dot_x = cx
+        dot_y = yy + P(13)
+        dot_r = P(3)
+        d.ellipse([dot_x, dot_y, dot_x + dot_r * 2, dot_y + dot_r * 2],
+                  fill=RED if is_live else GRAY)
+        cx += dot_r * 2 + P(7)
+
+        d.text((cx, yy), uname, font=f_nm, fill=INK)
+        cx += _tl(d, uname, f_nm) + P(9)
+
+        # @全体 标记
+        if r.get("at_all"):
+            tw = _tl(d, "@全体", f_tag) + P(10)
+            d.rounded_rectangle(
+                [cx, yy + P(2), cx + tw, yy + P(15)],
+                radius=P(3), fill=(255, 240, 240), outline=(240, 190, 190),
+            )
+            d.text((cx + P(5), yy + P(3)), "@全体", font=f_tag, fill=RED)
+            cx += tw + P(6)
+
+        # 通知开关标签
+        tags = []
+        if r.get("notify_live", 1):
+            tags.append(("直播✓", (232, 248, 236), (150, 210, 165), (70, 150, 90)))
+        else:
+            tags.append(("直播✕", (246, 246, 248), (225, 225, 232), GRAY))
+        if r.get("notify_dynamic", 1):
+            tags.append(("动态✓", (236, 242, 252), (160, 190, 230), (70, 110, 180)))
+        else:
+            tags.append(("动态✕", (246, 246, 248), (225, 225, 232), GRAY))
+
+        for label, bg_c, bd_c, fg_c in tags:
+            tw = _tl(d, label, f_tag) + P(10)
+            d.rounded_rectangle(
+                [cx, yy + P(2), cx + tw, yy + P(15)],
+                radius=P(3), fill=bg_c, outline=bd_c,
+            )
+            d.text((cx + P(5), yy + P(3)), label, font=f_tag, fill=fg_c)
+            cx += tw + P(5)
+
+        # ── 第二行：UID · 房间 · 订阅人 ──
+        meta_bits = [f"UID {uid}", f"房间 {room_id}"]
+        added_by = str(r.get("added_by") or "").strip()
+        if added_by:
+            meta_bits.append(f"由 {added_by} 订阅")
+        d.text((x + TX, yy + P(21)), " · ".join(meta_bits), font=f_md, fill=SUB)
+
+    # ── 正在直播 ──
+    if living:
+        d.text((x, y), f"正在直播（{len(living)}）",
+               font=_font(P(13), bold=True), fill=RED)
+        y += P(sect_h)
+        for r in living:
+            _draw_row(r, y, True)
+            y += P(row_h)
+
+    # ── 未开播 ──
+    if offline:
+        if living:
+            y += P(6)
+        d.text((x, y), f"未开播（{len(offline)}）",
+               font=_font(P(13), bold=True), fill=GRAY)
+        y += P(sect_h)
+        for r in offline:
+            _draw_row(r, y, False)
+            y += P(row_h)
+
+    # ── 页脚 ──
+    y += P(8)
+    d.line([(x, y), (x + w, y)], fill=LINE, width=P(1))
+    d.text((x, y + P(10)),
+           "取消订阅：/取消订阅 <UID|名字>　　"
+           "添加订阅：/B站订阅 <UID|名字>",
            font=_font(P(9)), fill=GRAY)
 
     out = io.BytesIO()
