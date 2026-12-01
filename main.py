@@ -1556,7 +1556,10 @@ class BiliLiveInfoPlugin(Star):
                     import os
 
                     fname = os.path.basename(img_name)   # 防目录穿越
-                    img_path = os.path.join(self.data_dir, fname)
+                    # ⚠️ 属性名是 self._data_dir（initialize 里赋值），
+                    #    写成 self.data_dir 会 AttributeError，静默退回文字。
+                    data_dir = getattr(self, "_data_dir", "") or os.path.dirname(__file__)
+                    img_path = os.path.join(data_dir, fname)
                     if os.path.isfile(img_path):
                         with open(img_path, "rb") as f:
                             raw = f.read()
