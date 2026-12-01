@@ -92,7 +92,7 @@ class BiliLiveInfoPlugin(Star):
 
     @property
     def xixi_url(self) -> str:
-        return str(self._cfg("xl_xixi_url", "http://192.168.1.5:8800")).strip()
+        return str(self._cfg("xl_xixi_url", "http://127.0.0.1:8800")).strip()
 
     @property
     def db_api_url(self) -> str:
@@ -101,7 +101,7 @@ class BiliLiveInfoPlugin(Star):
         不填则只用汐汐的 HTTP 接口（弹幕会被截断在 20000 条）。
         填了能拿到完整数据。
         """
-        return str(self._cfg("xl_db_api_url", "http://192.168.1.5:8801")).strip()
+        return str(self._cfg("xl_db_api_url", "http://127.0.0.1:8801")).strip()
 
     @property
     def show_avatar(self) -> bool:
@@ -1042,14 +1042,18 @@ class BiliLiveInfoPlugin(Star):
         if not dyn_id:
             return None
 
-        # B 站 cookie（能从汐汐目录读就读，读不到也能截图）
+        # B 站 cookie（能读到就读，读不到也能截图，只是成功率低一些）
+        # 路径优先取配置项 xl_bili_auth_file，未配置时只用 AstrBot 数据目录下的默认位置。
+        # 不写死任何作者环境的绝对路径。
         cookies = {}
         try:
-            # AstrBot 容器里通常访问不到汐汐目录，这里尝试几个常见位置
-            for fp in (
-                "/AstrBot/data/bilibili-auth.json",
-                "/vol1/1000/docker/xixitools/data/bililive/bilibili-auth.json",
-            ):
+            cand = []
+            cfg_path = str(self._cfg("xl_bili_auth_file", "") or "").strip()
+            if cfg_path:
+                cand.append(cfg_path)
+            # AstrBot 插件数据目录下的通用位置
+            cand.append("/AstrBot/data/bilibili-auth.json")
+            for fp in cand:
                 cookies = load_auth_cookies(fp)
                 if cookies:
                     break
