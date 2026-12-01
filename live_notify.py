@@ -49,12 +49,7 @@ import os
 import time
 from typing import Any
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover
-    import logging
-
-    logger = logging.getLogger("astrbot.bili_live_info")
+from astrbot.api import logger
 
 
 class LiveSubscriptionStore:
