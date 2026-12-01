@@ -51,35 +51,6 @@ AstrBot 插件：查询 B 站直播间数据并渲染成图片看板，支持直
 > **`/添加监听`** = 让汐汐开始采集这个直播间的数据（不推送）
 > **`/B站订阅`** = 让汐汐在主播开播/发动态时推送到本群
 
-### ⚠️ 参数规则：两套体系严格分开
-
-UID 和房间号**都是纯数字**，无法从输入本身区分。早期版本混用，
-会出现「同一个数字在这个指令能用、在那个指令不能用」的问题。
-
-现在按指令体系严格分开，**各自闭合**：
-
-| 体系 | 指令 | 数字含义 | 房间号 | 名字 | UID |
-| --- | --- | --- | --- | --- | --- |
-| **房间体系** | `/查直播` `/添加监听` `/查盲盒`<br>`/查直播记录` `/添加监听转发` `/撤销监听转发` | 房间号 | ✅ | ✅ | ❌ |
-| **订阅体系** | `/B站订阅` `/取消订阅` | UID | ❌ | ✅ | ✅ |
-
-**填错体系会怎样**：
-
-```
-/查直播 194484313          ← UID 填到房间体系
-❌ 没能定位到「194484313」对应的直播间。
-⚠️ 注意：纯数字按房间号处理，不是 UID。
-```
-
-```
-/B站订阅 6154037           ← 房间号填到订阅体系
-⚠️ 6154037 看起来是房间号，不是 UID。
-它对应的是「Asaki大人」，该主播的 UID 是 194484313。
-请改用：/B站订阅 194484313
-```
-
-两边都会告诉你正确用法，不用猜。
-
 ---
 
 ## 一、数据查询
@@ -91,11 +62,10 @@ UID 和房间号**都是纯数字**，无法从输入本身区分。早期版本
 ```
 /查直播 6154037              房间号
 /查直播 Asaki大人            主播名字（自动搜索）
+/查直播 194484313            主播 UID
+/查直播 --uid 194484313      强制按 UID 解析
 /查直播 --name Asaki大人     强制按名字搜索
 ```
-
-> **不支持 UID**。房间号和 UID 都是纯数字，混用会查错人。
-> 需要按 UID 查询请用 `/B站订阅` 体系。
 
 支持模糊匹配：`/查直播 asaki`、`/查直播 鬼汐`
 
@@ -106,13 +76,10 @@ UID 和房间号**都是纯数字**，无法从输入本身区分。早期版本
 ### `/查盲盒` —— 盲盒盈亏统计
 
 ```
-/查盲盒 6154037                    房间号
-/查盲盒 Asaki大人                  主播名字
-/查盲盒 6154037 --user 7452713     只看某个观众
+/查盲盒 6154037              房间号
+/查盲盒 Asaki大人            主播名字
+/查盲盒 6154037 7452713      再加一个 UID，只看这个用户
 ```
-
-> **不支持主播 UID**。观众筛选用 `--user`，不再用位置参数
-> （房间号也是数字，末尾数字容易被误判）。
 
 **可选参数**
 
@@ -186,9 +153,8 @@ UID 和房间号**都是纯数字**，无法从输入本身区分。早期版本
 ```
 /添加监听 6154037        房间号
 /添加监听 Asaki大人      主播名字
+/添加监听 194484313      主播 UID
 ```
-
-> **不支持 UID**。要订阅开播通知请用 `/B站订阅`。
 
 添加后汐汐会连接该直播间，开始采集弹幕、礼物、舰长等数据。**不推送任何消息**。
 
@@ -236,11 +202,9 @@ UID 和房间号**都是纯数字**，无法从输入本身区分。早期版本
 
 ```
 /B站订阅 194484313          主播 UID
-/B站订阅 Asaki大人          主播名字
+/B站订阅 6154037            房间号（自动换成 UID）
 /B站订阅 194484313 at_all   开播时 @全体成员
 ```
-
-> **不支持房间号**。填房间号会被拦截，并提示正确的 UID。
 
 订阅后，主播**开播、下播、发布新动态**时都会推送到本群。
 
@@ -255,11 +219,9 @@ UID 和房间号**都是纯数字**，无法从输入本身区分。早期版本
 ### `/取消订阅 <UID|房间号>`
 
 ```
-/取消订阅 194484313        按 UID
-/取消订阅 Asaki大人        按主播名字
+/取消订阅 194484313
+/取消订阅 6154037
 ```
-
-> **不支持房间号**。只认本群已订阅的 UID 或主播名字。
 
 ### `/订阅列表`
 
@@ -403,9 +365,80 @@ AstrBot 面板 → 插件 → **监听转发**
 ```
 aiohttp>=3.8.0       HTTP 请求
 Pillow>=9.0.0        看板图片渲染
+playwright>=1.40.0   动态截图（还需单独下载浏览器，见下节）
 ```
 
-动态推送的截图功能需要 Chromium（Playwright 安装的即可，容器内会自动查找）。
+---
+
+## 动态截图（可选但推荐）
+
+动态推送时把 B站官方页面截成图片。**不装也能用，只是推送里少了截图**，
+消息上会标注「封面+文字（截图失败）」。
+
+需要三步，缺一步都会失败：
+
+### 第一步：装 Python 包
+
+```bash
+pip install playwright
+```
+
+插件的 `requirements.txt` 已包含，正常装依赖时会自动装好。
+
+### 第二步：下载 Chromium 浏览器
+
+```bash
+playwright install chromium
+```
+
+> **国内下载卡住怎么办**：默认从 `playwright.azureedge.net` 拉，往往很慢或超时。
+> 换国内镜像能秒下：
+>
+> ```bash
+> PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright \
+>   playwright install chromium
+> ```
+>
+> 下载约 115MB。如果提示 `An active lockfile is found`，说明上次安装被中断，
+> 把 `/root/.cache/ms-playwright/__dirlock` 改名或删掉再试。
+
+### 第三步：装系统依赖（仅 Linux）
+
+Chromium 依赖一批系统库，Docker 镜像里通常没有：
+
+```bash
+apt-get update
+apt-get install -y \
+  libnspr4 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+  libxcomposite1 libxdamage1 libatspi2.0-0 libxrandr2 libgbm1 \
+  libpango-1.0-0 libcairo2 libasound2
+```
+
+> **Windows / macOS 用户跳过这步**，系统自带这些库。
+
+### 验证是否装好
+
+```bash
+# 第一、二步：浏览器能不能找到
+python3 -c "from playwright.sync_api import sync_playwright; \
+  p = sync_playwright().start(); b = p.chromium.launch(); print('OK'); b.close(); p.stop()"
+
+# 第三步：有没有缺库
+ldd ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome | grep "not found"
+# 没有输出 = 依赖齐全
+```
+
+### 常见错误对照
+
+| 日志里的错误 | 缺什么 | 怎么修 |
+| --- | --- | --- |
+| `No module named 'playwright'` | 第一步 | `pip install playwright` |
+| `Executable doesn't exist at ...` | 第二步 | `playwright install chromium` |
+| `error while loading shared libraries: libnspr4.so` | 第三步 | 装上面列的系统库 |
+| `An active lockfile is found` | 上次安装残留 | 删 `__dirlock` 后重试 |
+
+> **Docker 用户注意**：第二、三步的改动在容器重建后会丢失。
+> 建议写进 Dockerfile 或用 `docker commit` 保存，否则每次重建都要重装。
 
 ---
 
