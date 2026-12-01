@@ -39,14 +39,7 @@ try:
 except ImportError:
     aiohttp = None  # type: ignore[assignment]
 
-try:
-    from astrbot.api import logger
-except ImportError:
-    import logging
-
-    logger = logging.getLogger("astrbot.bili_live_info")
-
-
+from astrbot.api import logger
 class DbApiClient:
     """汐汐 SQLite 查询服务客户端（8801）。"""
 
