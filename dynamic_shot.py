@@ -118,7 +118,33 @@ async def _get_context(cookies: dict | None = None):
             return _ctx
         except Exception as e:  # noqa: BLE001
             _failed = True
-            logger.warning(f"[bili_live] Chromium 启动失败，动态将退回纯文字: {e}")
+            msg = str(e)
+            # 三种常见失败原因给出针对性提示，别让用户去猜
+            if "No module named 'playwright'" in msg or "playwright" in msg.lower() and "module" in msg.lower():
+                hint = (
+                    "未安装 Playwright。执行：pip install playwright>=1.40.0"
+                    "（插件 requirements.txt 已包含，通常是装依赖时被跳过）"
+                )
+            elif "Executable doesn't exist" in msg or "executable" in msg.lower():
+                hint = (
+                    "浏览器未下载。执行：playwright install chromium"
+                    "\n若下载卡住，可用国内镜像："
+                    "\n  PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright "
+                    "playwright install chromium"
+                )
+            elif "shared libraries" in msg or "libnspr4" in msg or "libnss3" in msg:
+                hint = (
+                    "缺少 Chromium 系统依赖库（Linux）。执行："
+                    "\n  apt-get update && apt-get install -y "
+                    "libnspr4 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 "
+                    "libxcomposite1 libxdamage1 libatspi2.0-0 libxrandr2 libgbm1 "
+                    "libpango-1.0-0 libcairo2 libasound2"
+                )
+            else:
+                hint = "详见 README「动态截图」章节"
+            logger.warning(
+                f"[bili_live] Chromium 启动失败，动态将退回纯文字。{hint}\n  原始错误: {msg}"
+            )
             return None
 
 
@@ -166,6 +192,7 @@ async def screenshot_dynamic(
     *,
     cookies: dict | None = None,
     timeout_ms: int = 40000,
+    footer_text: str = "",
 ) -> bytes | None:
     """打开动态官方页面并截取 .bili-opus-view。
 
@@ -173,6 +200,7 @@ async def screenshot_dynamic(
         dyn_id: 动态 id（id_str）
         cookies: B 站登录 cookie（可选，有则更稳）
         timeout_ms: 页面加载超时
+        footer_text: 非空时，在图片底部拼一条白底信息条
 
     Returns:
         PNG 字节；失败返回 None
@@ -234,6 +262,8 @@ async def screenshot_dynamic(
                     continue
                 png = await el.screenshot(type="png")
                 if png and len(png) > 3000:
+                    if footer_text:
+                        png = append_footer(png, footer_text)
                     logger.info(
                         f"[bili_live] 动态 {dyn_id} 截图成功"
                         f"（{sel} {int(box['width'])}x{int(box['height'])}，"
@@ -270,3 +300,90 @@ def load_auth_cookies(auth_file: str) -> dict:
         return d.get("cookies") or {}
     except Exception:  # noqa: BLE001
         return {}
+
+
+# ══════════════════════════════════════════════════════════
+# 底部信息条（白底 + 文字）
+# ══════════════════════════════════════════════════════════
+
+_FOOTER_FONTS = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+
+
+def _footer_font(size: int):
+    from PIL import ImageFont
+    for fp in _FOOTER_FONTS:
+        try:
+            if os.path.exists(fp):
+                return ImageFont.truetype(fp, size)
+        except Exception:  # noqa: BLE001
+            continue
+    try:
+        return ImageFont.load_default()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def append_footer(png: bytes, text: str, *, scale: int = 2) -> bytes:
+    """在图片底部拼一条白底信息条。
+
+    Args:
+        png:  原始截图（PNG 字节）
+        text: 底栏文字，如 "2026-11-30 22:01 · AstrBot x 鬼汐酱 · 数据来源：汐汐工具箱"
+        scale: 渲染倍率（截图是 DPR=2 的，底栏也用 2 倍保持清晰）
+
+    Returns:
+        合成后的 PNG 字节；失败原样返回
+    """
+    if not png or not str(text or "").strip():
+        return png
+    try:
+        import io
+        from PIL import Image, ImageDraw
+
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        w, h = img.size
+
+        fs = max(int(12 * scale), 16)          # 字号
+        pad_x = int(18 * scale)                # 左右内边距
+        pad_y = int(11 * scale)                # 上下内边距
+        bar_h = fs + pad_y * 2
+
+        font = _footer_font(fs)
+
+        # 量文字宽度，必要时截断加省略号
+        tmp = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        txt = str(text)
+
+        def _tw(t: str) -> int:
+            try:
+                return int(tmp.textlength(t, font=font))
+            except Exception:  # noqa: BLE001
+                return len(t) * fs
+
+        max_w = w - pad_x * 2
+        if _tw(txt) > max_w:
+            s2 = txt
+            while s2 and _tw(s2 + "…") > max_w:
+                s2 = s2[:-1]
+            txt = (s2 + "…") if s2 else "…"
+
+        # 新建画布：原图 + 白条
+        out = Image.new("RGB", (w, h + bar_h), (255, 255, 255))
+        out.paste(img, (0, 0))
+
+        d = ImageDraw.Draw(out)
+        # 白条与图片之间的细分隔线（浅灰，几乎看不出但有层次）
+        d.line([(0, h), (w, h)], fill=(238, 238, 242), width=max(1, scale))
+        # 文字：居左，垂直居中
+        d.text((pad_x, h + pad_y), txt, font=font, fill=(136, 136, 144))
+
+        buf = io.BytesIO()
+        out.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[bili_live] 底部信息条合成失败（返回原图）: {e}")
+        return png
