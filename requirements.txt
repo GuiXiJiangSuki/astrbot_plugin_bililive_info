@@ -1,2 +1,8 @@
 aiohttp>=3.8.0
 Pillow>=9.0.0
+
+# 动态推送的截图功能需要 Playwright（用它的 Chromium 渲染 B站官方页面）
+# ⚠️ 装完这个包还不够，还需要单独下载浏览器：
+#     playwright install chromium
+# Linux 还要装系统依赖，详见 README「动态截图」章节。
+playwright>=1.40.0
