@@ -130,7 +130,7 @@ class XixiClient:
     def __init__(
         self, base_url: str, timeout: float = 12.0, db_api_url: str = ""
     ) -> None:
-        # base_url 形如 http://192.168.1.5:8800
+        # base_url 形如 http://127.0.0.1:8800
         self.base = (base_url or "").rstrip("/")
         self.timeout = timeout
         # SQLite 查询服务（可选，能拿到比 /history 更完整的数据）
