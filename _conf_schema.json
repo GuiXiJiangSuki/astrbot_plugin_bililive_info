@@ -17,6 +17,12 @@
     "default": "http://127.0.0.1:8801",
     "hint": "汐汐内置的历史数据库查询接口。填了能拿到完整统计（弹幕不截断、营收精确、大航海实付金额、开播时长）"
   },
+  "xl_bili_auth_file": {
+    "description": "B站登录态文件（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "动态截图需要 B站登录态来提高成功率。填 bilibili-auth.json 的绝对路径；留空则只用 AstrBot 数据目录下的默认位置，不填也能截图，只是成功率略低。"
+  },
   "xl_show_avatar": {
     "description": "看板显示主播头像",
     "type": "bool",
