@@ -593,7 +593,7 @@ function render() {
         try {
           const r = // ⚠️ 路由名必须是 relay-set-price（后端注册的名字），
           // 写成 relay-min-price 会 404「未找到该路由」
-          await apiPost('relay-set-price', { group: gid, roomId: rid, minPrice: val });
+          await apiPost('relay-set-price', { group: gid, room: rid, minPrice: val });
           if (r && r.success === false) throw new Error(r.message || '保存失败');
           toast(val > 0 ? `已设置：低于 ¥${val} 的礼物不转发` : '已取消金额限制', 'ok');
           await load();
@@ -639,7 +639,7 @@ function render() {
       try {
         const r = // ⚠️ 路由名必须是 relay-remove（后端注册的名字），
         // 写成 relay-delete 会 404「未找到该路由」
-        await apiPost('relay-remove', { group: gid, roomId: rid });
+        await apiPost('relay-remove', { group: gid, room: rid });
         console.log('[relay] 删除响应', r);
         if (r && r.success === false) throw new Error(r.message || '删除失败');
         toast('已删除', 'ok');
