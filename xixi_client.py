@@ -35,13 +35,7 @@ try:
 except ImportError:
     aiohttp = None  # type: ignore[assignment]
 
-try:
-    from astrbot.api import logger
-except ImportError:
-    import logging
-
-    logger = logging.getLogger("astrbot.bili_live_info")
-
+from astrbot.api import logger
 # 图表显示最近多少天（柱形图数量）
 DAILY_DAYS = 7
 
