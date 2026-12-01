@@ -1467,17 +1467,29 @@ class BiliLiveInfoPlugin(Star):
                 f"观众 {snap.users}"
             )
 
-    @filter.command("B站")
+    # ⚠️ AstrBot 的指令匹配是 startswith 精确比对，区分大小写，
+    # 且「/B站帮助」这种连写不会匹配「B站」，必须把每种写法都列成别名。
+    @filter.command(
+        "B站",
+        alias={
+            # 中文连写（B 大写）
+            "B站帮助", "B站功能", "B站菜单", "B站指令", "B站说明",
+            # 中文连写（b 小写）
+            "b站", "b站帮助", "b站功能", "b站菜单", "b站指令", "b站说明",
+            # 英文
+            "bilihelp", "bilibilihelp",
+        },
+    )
     async def cmd_bili_help(self, event: AstrMessageEvent):
         """查看本插件的全部指令和功能。
 
-        用法：
-            /B站            查看帮助
-            /B站 帮助       同上
-            /B站 功能       同上
-            /B站 菜单       同上
+        支持的写法（大小写不限）：
+            /B站  /b站
+            /B站帮助  /B站功能  /B站菜单  /B站指令  /B站说明
+            /b站帮助  /b站功能  /b站菜单  /b站指令  /b站说明
+            /bilihelp  /bili  /bilibilihelp
 
-        也接受英文 help / menu。
+        另外 /B站 后面跟任意参数（如「/B站 帮助」）也会显示帮助。
         """
         text = (
             "📺 哔哩哔哩查直播 · 指令说明\n"
