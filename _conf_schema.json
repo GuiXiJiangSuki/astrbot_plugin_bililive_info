@@ -29,6 +29,26 @@
     "default": true,
     "hint": "在图片左上角显示主播头像"
   },
+  "xl_help_mode": {
+    "description": "/B站 帮助的显示方式",
+    "type": "string",
+    "default": "text",
+    "options": [
+      "text",
+      "image"
+    ],
+    "labels": [
+      "文字（纯文本排版）",
+      "图片（菜单卡片）"
+    ],
+    "hint": "文字=直接发指令说明；图片=发一张排好版的菜单图。选图片时，需把图片放到插件数据目录下的 help-menu.png。"
+  },
+  "xl_help_image": {
+    "description": "帮助图片文件名",
+    "type": "string",
+    "default": "help-menu.png",
+    "hint": "选「图片」模式时读取的文件，放在 AstrBot 的 plugin_data/astrbot_plugin_bililive_info/ 目录下。留空则退回文字模式。"
+  },
   "xl_relay_enabled": {
     "description": "启用监听转发",
     "type": "bool",
