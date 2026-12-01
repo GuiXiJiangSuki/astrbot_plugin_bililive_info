@@ -1544,6 +1544,33 @@ class BiliLiveInfoPlugin(Star):
             "📦 数据由汐汐工具箱提供，需先部署工具箱。\n"
             "🔗 https://github.com/GuiXiJiangSuki/xixi-toolbox-release"
         )
+        # ── 图片模式：发排好版的菜单卡片 ──
+        # 配置项 xl_help_mode = image 时启用；
+        # 图片放插件数据目录，文件名由 xl_help_image 指定（默认 help-menu.png）。
+        # 读不到图片 / 配置成 text 时，一律退回上面的文字版。
+        mode = str(self._cfg("xl_help_mode", "text") or "text").strip().lower()
+        if mode == "image":
+            img_name = str(self._cfg("xl_help_image", "help-menu.png") or "").strip()
+            if img_name:
+                try:
+                    import os
+
+                    fname = os.path.basename(img_name)   # 防目录穿越
+                    img_path = os.path.join(self.data_dir, fname)
+                    if os.path.isfile(img_path):
+                        with open(img_path, "rb") as f:
+                            raw = f.read()
+                        if raw:
+                            yield event.chain_result(
+                                [Image.fromBase64(base64.b64encode(raw).decode("ascii"))]
+                            )
+                            return
+                    logger.warning(
+                        f"[bili_live] 帮助图片不存在，退回文字: {img_path}"
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[bili_live] 帮助图片读取失败，退回文字: {exc}")
+
         yield event.plain_result(text)
 
     @filter.command("监听列表")
