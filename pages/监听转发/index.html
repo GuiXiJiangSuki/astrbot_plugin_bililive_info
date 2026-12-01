@@ -591,7 +591,9 @@ function render() {
         if (val < 0) return toast('金额不能为负数', 'err');
         saveBtn.disabled = true;
         try {
-          const r = await apiPost('relay-min-price', { group: gid, roomId: rid, minPrice: val });
+          const r = // ⚠️ 路由名必须是 relay-set-price（后端注册的名字），
+          // 写成 relay-min-price 会 404「未找到该路由」
+          await apiPost('relay-set-price', { group: gid, roomId: rid, minPrice: val });
           if (r && r.success === false) throw new Error(r.message || '保存失败');
           toast(val > 0 ? `已设置：低于 ¥${val} 的礼物不转发` : '已取消金额限制', 'ok');
           await load();
@@ -635,7 +637,9 @@ function render() {
       btn.disabled = true;
       btn.textContent = '删除中…';
       try {
-        const r = await apiPost('relay-delete', { group: gid, roomId: rid });
+        const r = // ⚠️ 路由名必须是 relay-remove（后端注册的名字），
+        // 写成 relay-delete 会 404「未找到该路由」
+        await apiPost('relay-remove', { group: gid, roomId: rid });
         console.log('[relay] 删除响应', r);
         if (r && r.success === false) throw new Error(r.message || '删除失败');
         toast('已删除', 'ok');
