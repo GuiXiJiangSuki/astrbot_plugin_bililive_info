@@ -437,8 +437,39 @@ ldd ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome | grep "not found"
 | `error while loading shared libraries: libnspr4.so` | 第三步 | 装上面列的系统库 |
 | `An active lockfile is found` | 上次安装残留 | 删 `__dirlock` 后重试 |
 
-> **Docker 用户注意**：第二、三步的改动在容器重建后会丢失。
-> 建议写进 Dockerfile 或用 `docker commit` 保存，否则每次重建都要重装。
+> **Docker 用户注意**：第二、三步的改动在容器重建后会丢失
+> （缓存目录和 apt 装的库都不在镜像里）。
+
+### 一键修复（Docker 用户推荐）
+
+插件自带修复脚本 `fix-chromium.sh`，把上面三步串起来，并自动处理常见坑
+（残留锁、apt 索引为空、默认下载源卡死）。
+
+**宿主机执行**（推荐，脚本会自动进入容器）：
+
+```bash
+bash <AstrBot数据目录>/fix-chromium.sh
+```
+
+**或在容器内执行**：
+
+```bash
+docker exec astrbot bash /AstrBot/data/fix-chromium.sh
+```
+
+脚本做五件事，每步都会先检测、已装好就跳过（可反复执行）：
+
+| 步骤 | 作用 |
+| --- | --- |
+| 1/5 | 检查 Playwright Python 包 |
+| 2/5 | 清理上次中断残留的 `__dirlock`（改名保留，不删除） |
+| 3/5 | 检查 Chromium，缺则用国内镜像下载 |
+| 4/5 | `ldd` 检查系统库，缺则 apt 安装（含索引异常重试） |
+| 5/5 | 真实启动浏览器截图，验证是否真的能用 |
+
+最后会明确告诉你「修复完成」还是失败，并给出对应的排查方向。
+
+> 容器重建后重新执行一次即可。
 
 ---
 
