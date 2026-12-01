@@ -28,14 +28,7 @@ try:
 except ImportError:
     from xixi_client import LiveSnapshot  # type: ignore
 
-try:
-    from astrbot.api import logger
-except ImportError:
-    import logging
-
-    logger = logging.getLogger("astrbot.bili_live_info")
-
-
+from astrbot.api import logger
 # 柱形图显示最近多少天
 CHART_DAYS = 7
 
