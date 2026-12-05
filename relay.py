@@ -114,14 +114,13 @@ def _pick(d: dict, *keys, default=""):
     return default
 
 
-def format_event(ev: dict, anchor: str = "") -> str | None:
+def format_event(ev: dict) -> str | None:
     """
     把一个汐汐事件格式化成群消息文本。
     返回 None 表示这类事件不转发。
 
-    anchor：主播名（来自 hello 包的 rooms[].anchor）。
-      转发到多个群时，只看消息分不清是哪个直播间的，
-      所以每条消息都带上主播名。
+    ⚠️ 这里不加主播名前缀！主播名由调用方统一加（见 _on_message 里的 prefix），
+       否则会和外层的前缀叠起来变成「【A】【A】」。
     """
     kind = str(ev.get("kind") or "")
     if kind not in RELAY_KINDS:
@@ -131,15 +130,13 @@ def format_event(ev: dict, anchor: str = "") -> str | None:
     uid = ev.get("uid") or 0
     who = f"{uname}({uid})" if uid else uname
 
-    # 主播名前缀：没有主播名就不加（盲盒分支里有同名的 head 变量，别撞名）
-    ahead = f"【{anchor}】" if anchor else ""
 
 
     if kind == "danmaku":
         _t = str(_pick(ev, "text", "message", default="")).strip()
         if not _t:
             return None
-        return f"{ahead}[弹幕] {who}: {_t}"
+        return f"[弹幕] {who}: {_t}"
 
     if kind == "gift":
         """
@@ -162,13 +159,13 @@ def format_event(ev: dict, anchor: str = "") -> str | None:
         price = ev.get("price")
         coin = str(_pick(ev, "coinType", "coin_type", default="gold"))
         if coin == "silver" or not price:
-            return f"{ahead}[礼物] {who}{act}了{num}个{name}(免费)"
-        return f"{ahead}[礼物] {who}{act}了{num}个{name}(¥{_fmt_money(price)})"
+            return f"[礼物] {who}{act}了{num}个{name}(免费)"
+        return f"[礼物] {who}{act}了{num}个{name}(¥{_fmt_money(price)})"
 
     if kind == "sc":
         price = ev.get("price")
         text = str(_pick(ev, "text", "message", default=""))
-        return f"{ahead}[醒目留言] {who}说: {text}(¥{_fmt_money(price)})"
+        return f"[醒目留言] {who}说: {text}(¥{_fmt_money(price)})"
 
     if kind == "blindbox":
         box = str(_pick(ev, "boxName", default="盲盒"))
@@ -203,12 +200,12 @@ def format_event(ev: dict, anchor: str = "") -> str | None:
             except (TypeError, ValueError):
                 tail = ""
 
-        return f"{ahead}[盲盒] {who}{head}{out}{tail}"
+        return f"[盲盒] {who}{head}{out}{tail}"
 
     if kind == "guard":
         lv = str(_pick(ev, "levelName", "guardName", default="舰长"))
         # 上舰消息不带金额（用户要求：只显示谁成为了什么舰）
-        return f"{ahead}[上舰] {who}成为了{lv}"
+        return f"[上舰] {who}成为了{lv}"
 
     return None
 
@@ -552,8 +549,7 @@ class RelayForwarder:
 
 
         # 主播名（hello 包里缓存的）；没有就退回房间号，至少能分辨是哪个直播间
-        anchor = (self._anchor_of or {}).get(room_id) or ""
-        text = format_event(ev, anchor)
+        text = format_event(ev)
         if not text:
             return
 
@@ -613,9 +609,16 @@ class RelayForwarder:
             return
         self.log(f"[转发] 房间 {room_id} {kind} → {len(targets)} 个群: {text[:50]}")
 
-        # 带上房间备注，多房间转发到同一个群时能区分
-        alias = str(targets[0].get("alias") or "").strip()
-        prefix = f"【{alias}】" if (self.show_prefix and alias) else ""
+        # 带上主播名，多房间转发到同一个群时能区分
+        # ─────────────────────────────────────────────
+        # ⚠️ 只加一次前缀！之前 format_event 里也加了主播名，
+        #    和这里的 prefix 叠起来就成了「【Asaki大人】【Asaki大人】」。
+        #    现在统一在这里加，format_event 只负责拼消息正文。
+        #
+        # 主播名优先（hello 包里的真实主播名），
+        # 没有再用规则里配的备注 alias。
+        name = (self._anchor_of or {}).get(room_id) or str(targets[0].get("alias") or "").strip()
+        prefix = f"【{name}】" if (self.show_prefix and name) else ""
         line = prefix + text
 
         for r in targets:
