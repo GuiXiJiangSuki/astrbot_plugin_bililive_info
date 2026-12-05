@@ -486,22 +486,38 @@ function render() {
           <span class="ico">👥</span>
           <div class="ginfo">
             <div class="gname">${g.groupName ? esc(g.groupName) : '未知群名'}</div>
-            <div class="gid">群号 ${esc(g.group)}</div>
+            <div class="gid">群号 ${esc(g.groupOpenid || g.group)}${
+            (g.allGroups && g.allGroups.length > 1)
+              ? ` <span class="multi-bot" title="这个群在你的 ${g.allGroups.length} 个机器人账号下都有转发规则，已合并显示">· ${g.allGroups.length} 个机器人</span>`
+              : ''
+          }</div>
           </div>
           <span class="cnt">${rooms.length} 个直播间</span>
         </div>
         ${rooms.map((r) => {
-          const name = r.alias || r.anchor || ('房间 ' + r.roomId);
+          /**
+           * 主播名回退顺序：自定义别名 → 主播昵称 → 房间号。
+           * ─────────────────────────────────────────────
+           * ⚠️ 之前这里读的是 r.anchor，但后端返回的字段叫 r.uname
+           * （main.py relay_list 里 rm["uname"] = anchor.get("uname")），
+           * 字段名对不上 → r.anchor 永远 undefined → 只显示房间号。
+           */
+          const anchorName = r.uname || '';
+          const name = r.alias || anchorName || ('房间 ' + r.roomId);
           const subBits = [];
-          if (r.anchor && r.anchor !== name) subBits.push(esc(r.anchor));
+          // 有别名时，把主播昵称作为副标题显示出来
+          if (r.alias && anchorName && anchorName !== r.alias) subBits.push(esc(anchorName));
           subBits.push(`<code>${r.roomId}</code>`);
           if (r.addedAt) subBits.push(fmtTime(r.addedAt) + ' 添加');
 
+          /**
+           * 状态标签只认 r.live（后端 relay_list 里 rm["live"]）。
+           * 原来还有 r.state === 'open' 的分支，但后端没返回 state 字段，
+           * 那个分支永远走不到，等于死代码，去掉。
+           */
           const liveTag = r.live
             ? '<span class="state live">● 直播中</span>'
-            : (r.state === 'open'
-              ? '<span class="state conn">● 已连接</span>'
-              : '<span class="state off">未开播</span>');
+            : '<span class="state off">未开播</span>';
 
           return `
             <div class="row">
@@ -523,7 +539,7 @@ function render() {
                 ].map(([k, label]) => {
                   const on = r.kinds && r.kinds[k] !== false;
                   return `<button class="ksw ${on ? 'on' : 'off'} relay-kind-sw"
-                                  data-group="${esc(g.group)}" data-room="${r.roomId}"
+                                  data-group="${esc(r.group || g.group)}" data-room="${r.roomId}"
                                   data-kind="${k}" title="切换 ${label} 转发">${label}</button>`;
                 }).join('')}
               </div>
@@ -531,12 +547,12 @@ function render() {
                 <label>≥¥</label>
                 <input class="price-in" type="number" min="0" step="0.1"
                        value="${(r.minPrice || 0)}"
-                       data-group="${esc(g.group)}" data-room="${r.roomId}"
+                       data-group="${esc(r.group || g.group)}" data-room="${r.roomId}"
                        title="低于这个金额的礼物不转发，0 = 不限制" />
                 <button class="price-save" style="display:none"
-                        data-group="${esc(g.group)}" data-room="${r.roomId}">保存</button>
+                        data-group="${esc(r.group || g.group)}" data-room="${r.roomId}">保存</button>
               </div>
-              <button class="del" data-group="${esc(g.group)}" data-room="${r.roomId}">删除</button>
+              <button class="del" data-group="${esc(r.group || g.group)}" data-room="${r.roomId}">删除</button>
             </div>`;
         }).join('')}
       </div>`;

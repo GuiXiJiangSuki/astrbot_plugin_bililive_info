@@ -127,14 +127,42 @@ class LiveSnapshot:
 class XixiClient:
     """汐汐工具箱 HTTP 客户端。"""
 
+    """
+    B 站登录态文件的默认扫描路径（按优先级）。
+
+    ⚠️ 为什么不做成配置项：
+        用户不需要关心 Cookie 存在哪个文件里。插件会自动去这些位置找，
+        找到就直接用；找不到也不影响开播通知（那个不需要 Cookie）。
+    """
+    DEFAULT_AUTH_PATHS = (
+        "/AstrBot/data/bili-auth/bilibili-auth.json",   # 本插件推荐位置
+        "/AstrBot/data/bilibili-auth.json",             # AstrBot 数据根目录
+        "/AstrBot/data/xixi/bilibili-auth.json",        # 旧版兼容
+        "/data/bililive/bilibili-auth.json",            # 直接挂载汐汐目录的情况
+    )
+
     def __init__(
-        self, base_url: str, timeout: float = 12.0, db_api_url: str = ""
+        self,
+        base_url: str,
+        timeout: float = 12.0,
+        db_api_url: str = "",
+        bili_cookie: str = "",
     ) -> None:
         # base_url 形如 http://127.0.0.1:8800
         self.base = (base_url or "").rstrip("/")
         self.timeout = timeout
         # SQLite 查询服务（可选，能拿到比 /history 更完整的数据）
         self.db_api_url = (db_api_url or "").rstrip("/")
+
+        # ── B 站登录态（用于动态接口，开播接口不需要）──
+        # ① 优先用插件配置里直接填的 Cookie 字符串
+        self._bili_cookie_cfg = (bili_cookie or "").strip()
+        # ② 兜底：从固定的默认位置扫描登录态文件
+        #    （不再做成配置项，用户不用关心这些路径）
+        self._bili_cookie_cache = ""
+        self._bili_cookie_at = 0.0
+        # 记录本地直连模式是否可用（用于日志）
+        self.local_mode = True
 
     def _url(self, path: str) -> str:
         p = path if path.startswith("/") else "/" + path
@@ -161,6 +189,300 @@ class XixiClient:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[bili_live] {path} 请求失败: {exc}")
             return None
+
+    # ─────────────────────────────────────────
+    # B 站登录态（Cookie）
+    # ─────────────────────────────────────────
+    def _parse_auth_file(self, path: str) -> str:
+        """从 bilibili-auth.json 里提取 Cookie 字符串。
+
+        汐汐工具箱的格式：
+            {"cookies": {"SESSDATA": "...", "bili_jct": "...", ...}}
+        """
+        try:
+            import json as _json
+
+            with open(path, encoding="utf-8") as f:
+                d = _json.load(f)
+            ck = d.get("cookies") if isinstance(d, dict) else None
+            if isinstance(ck, dict) and ck.get("SESSDATA"):
+                return "; ".join(f"{k}={v}" for k, v in ck.items() if v)
+        except FileNotFoundError:
+            logger.debug(f"[bili_live] 登录态文件不存在: {path}")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[bili_live] 解析登录态文件失败 {path}: {exc}")
+        return ""
+
+    def get_cookie(self, force_refresh: bool = False) -> str:
+        """获取 B 站 Cookie。
+
+        优先级：
+            ① 插件配置里直接填的 Cookie
+            ② 配置的登录态文件（通常是汐汐的 bilibili-auth.json）
+            ③ 已知默认位置（汐汐容器挂载的路径）
+
+        结果缓存 5 分钟，避免每条动态都读一次文件。
+        """
+        import time as _time
+
+        now = _time.time()
+        if not force_refresh and self._bili_cookie_cache and now - self._bili_cookie_at < 300:
+            return self._bili_cookie_cache
+
+        # ① 配置里的 Cookie 字符串
+        if self._bili_cookie_cfg:
+            self._bili_cookie_cache = self._bili_cookie_cfg
+            self._bili_cookie_at = now
+            return self._bili_cookie_cfg
+
+        # ② 扫描固定的默认位置（用户不用配置，自动探测）
+        #    按优先级：本插件数据目录 → AstrBot 数据目录 → 旧版兼容路径
+        cands = list(self.DEFAULT_AUTH_PATHS)
+
+        for p in cands:
+            ck = self._parse_auth_file(p)
+            if ck:
+                self._bili_cookie_cache = ck
+                self._bili_cookie_at = now
+                logger.info(f"[bili_live] 已从 {p} 加载 B 站登录态")
+                return ck
+
+        return ""
+
+    def has_cookie(self) -> bool:
+        return bool(self.get_cookie())
+
+    async def _bili_get(self, url: str, referer: str = "https://space.bilibili.com/") -> dict | None:
+        """带 Cookie 请求 B 站接口（动态用）。"""
+        if aiohttp is None:
+            return None
+        cookie = self.get_cookie()
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Referer": referer,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        if cookie:
+            headers["Cookie"] = cookie
+        try:
+            tmo = aiohttp.ClientTimeout(total=self.timeout)
+            async with aiohttp.ClientSession(timeout=tmo) as sess:
+                async with sess.get(url, headers=headers) as resp:
+                    if resp.status != 200:
+                        logger.debug(f"[bili_live] {url} -> HTTP {resp.status}")
+                        return None
+                    return await resp.json(content_type=None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[bili_live] {url} 请求失败: {exc}")
+            return None
+
+    async def get_dynamics_local(self, uid: int, limit: int = 5) -> list[dict]:
+        """直连 B 站拉动态（不经过汐汐工具箱）。
+
+        用新版 space feed 接口，需要登录 Cookie，否则 412 风控。
+        返回结构和原 get_dynamics 一致，调用方不用改。
+        """
+        uid = int(uid or 0)
+        if not uid:
+            return []
+        if not self.has_cookie():
+            logger.debug("[bili_live] 无 B 站登录态，无法直连动态")
+            return []
+
+        url = (
+            "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
+            f"?host_mid={uid}&timezone_offset=-480&features=itemOpusStyle"
+        )
+        j = await self._bili_get(url, f"https://space.bilibili.com/{uid}/dynamic")
+        if not isinstance(j, dict):
+            return []
+        if j.get("code") != 0:
+            logger.debug(f"[bili_live] 动态 {uid} code={j.get('code')} msg={j.get('message')}")
+            return []
+
+        items_raw = (((j.get("data") or {}).get("items")) or [])[: int(limit)]
+        out: list[dict] = []
+        for it in items_raw:
+            try:
+                out.append(self._norm_dynamic(it, uid))
+            except Exception:  # noqa: BLE001
+                continue
+        return [x for x in out if x]
+
+    @staticmethod
+    def _norm_dynamic(it: dict, uid: int) -> dict | None:
+        """把 B 站新版动态结构转成插件内部统一结构。
+
+        输出字段（和原来走汐汐的一致）：
+            id / type / author / pubTime / text / title / cover / url / bvid / duration
+        """
+        if not isinstance(it, dict):
+            return None
+        dyn_id = str(it.get("id_str") or it.get("id") or "")
+        if not dyn_id:
+            return None
+
+        typ = str(it.get("type") or "")
+        mod = it.get("modules") or {}
+        author = ((mod.get("module_author") or {}).get("name")) or ""
+        pub_ts = int((mod.get("module_author") or {}).get("pub_ts") or 0)
+
+        text = ""
+        title = ""
+        cover = ""
+        bvid = ""
+        duration = 0
+        kind = "other"
+
+        dyn = mod.get("module_dynamic") or {}
+        desc = dyn.get("desc") or {}
+        if isinstance(desc, dict) and desc.get("text"):
+            text = str(desc.get("text"))
+
+        major = dyn.get("major") or {}
+        if isinstance(major, dict):
+            # 视频投稿
+            if major.get("archive"):
+                a = major["archive"]
+                title = str(a.get("title") or "")
+                cover = str(a.get("cover") or "")
+                bvid = str(a.get("bvid") or "")
+                duration = int(a.get("duration_text", "0").split(":")[0] or 0) * 60 if a.get("duration_text") else 0
+                kind = "av"
+            # 图文
+            elif major.get("draw"):
+                items = major["draw"].get("items") or []
+                if items:
+                    cover = str(items[0].get("src") or "")
+                kind = "draw"
+            # 转发
+            elif major.get("opus"):
+                o = major["opus"]
+                title = str(o.get("title") or "")
+                if o.get("pics"):
+                    cover = str(o["pics"][0].get("url") or "")
+                kind = "opus"
+
+        # 动态类型判定
+        if typ == "DYNAMIC_TYPE_AV":
+            kind = "av"
+        elif typ in ("DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_WORD"):
+            kind = "draw"
+        elif typ == "DYNAMIC_TYPE_FORWARD":
+            kind = "forward"
+        elif typ in ("DYNAMIC_TYPE_LIVE_RCMD", "DYNAMIC_TYPE_LIVE"):
+            # ⚠️ 直播类动态必须单独标记！
+            #
+            # 之前这里没写，直播动态会落到默认值 kind="other"。
+            # 而 dynamic_notify.py 的过滤逻辑认的是「原始类型名」
+            # （DYNAMIC_TYPE_LIVE_RCMD），但经过本函数转换后 type 已经变成
+            # "other"，两边对不上 → 过滤永远失效 → 直播动态被推送。
+            #
+            # 实测踩过：18:16 推了「傲慢的小肉包 发布了新动态（直播了）」。
+            kind = "live_dynamic"
+
+        url = f"https://t.bilibili.com/{dyn_id}"
+        if kind == "av" and bvid:
+            url = f"https://www.bilibili.com/video/{bvid}"
+
+        return {
+            "id": dyn_id,
+            "type": kind,
+            "raw_type": typ,   # 保留 B站原始类型，便于排查和过滤
+            "author": author,
+            "pubTime": pub_ts,
+            "text": text,
+            "title": title,
+            "cover": cover,
+            "url": url,
+            "bvid": bvid,
+            "duration": duration,
+            "uid": uid,
+        }
+
+    async def _get_master_info(self, uid: int) -> dict:
+        """查主播资料（昵称 + 头像）。
+
+        ⚠️ room/v1/Room/get_info 不返回 uname（返回 null），
+        必须用 live_user/v1/Master/info 单独查。
+        """
+        uid = int(uid or 0)
+        if not uid:
+            return {}
+        if aiohttp is None:
+            return {}
+        url = f"https://api.live.bilibili.com/live_user/v1/Master/info?uid={uid}"
+        try:
+            tmo = aiohttp.ClientTimeout(total=self.timeout)
+            async with aiohttp.ClientSession(timeout=tmo) as sess:
+                async with sess.get(url, headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                    "Referer": "https://live.bilibili.com/",
+                }) as resp:
+                    if resp.status != 200:
+                        return {}
+                    j = await resp.json(content_type=None)
+            if (j or {}).get("code") != 0:
+                return {}
+            info = ((j.get("data") or {}).get("info")) or {}
+            return {"uname": str(info.get("uname") or ""), "face": str(info.get("face") or "")}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    async def get_rooms_local(self, room_ids: list[int]) -> list[dict]:
+        """直连 B 站批量查房间状态（不经过汐汐工具箱）。
+
+        开播检测的核心：并发拉每个房间的 get_info，
+        转成和 get_rooms 一致的结构，调用方无需改动。
+        """
+        ids = [int(x) for x in (room_ids or []) if int(x or 0) > 0]
+        if not ids:
+            return []
+
+        async def one(rid: int) -> dict | None:
+            d = await self.get_room_info(rid)
+            if not d:
+                return None
+            uid = int(d.get("uid") or 0)
+            # get_info 不返回 uname，补查主播资料
+            uname = str(d.get("uname") or "")
+            face = str(d.get("user_cover") or d.get("keyframe") or "")
+            if uid and not uname:
+                mi = await self._get_master_info(uid)
+                uname = mi.get("uname") or ""
+                if mi.get("face"):
+                    face = str(mi["face"])
+            return self._norm_room({
+                "roomId": int(d.get("room_id") or rid),
+                "uid": uid,
+                "uname": uname,
+                "face": face,
+                "title": str(d.get("title") or ""),
+                "live": int(d.get("live_status") or 0) == 1,
+                "online": int(d.get("online") or 0),
+                "anchor": {
+                    "uid": uid,
+                    "uname": uname,
+                    "face": face,
+                    "title": str(d.get("title") or ""),
+                    "liveStatus": int(d.get("live_status") or 0),
+                    "online": int(d.get("online") or 0),
+                },
+            })
+
+        results = await asyncio.gather(*[one(r) for r in ids], return_exceptions=True)
+        out = []
+        for r in results:
+            if isinstance(r, dict) and r:
+                out.append(r)
+        return out
 
     @staticmethod
     def _norm_room(r: dict) -> dict:

@@ -11,17 +11,28 @@
     "default": "http://127.0.0.1:8800",
     "hint": "汐汐工具箱主界面地址（不带结尾斜杠）。插件用它的 /bililive/api/ 接口做实时操作"
   },
+  "xl_notify_source": {
+    "description": "通知数据来源",
+    "type": "string",
+    "default": "auto",
+    "hint": "local=完全自建直连B站（不依赖汐汐）；xixi=走汐汐工具箱；auto=优先自建失败回退汐汐",
+    "enum": [
+      "auto",
+      "local",
+      "xixi"
+    ]
+  },
+  "xl_bili_cookie": {
+    "description": "B站登录 Cookie（动态推送用）",
+    "type": "string",
+    "default": "",
+    "hint": "格式：SESSDATA=xxx; bili_jct=xxx; DedeUserID=xxx。留空则自动从下方的登录态文件读取。开播检测不需要 Cookie"
+  },
   "xl_db_api_url": {
     "description": "历史数据查询地址（推荐填）",
     "type": "string",
     "default": "http://127.0.0.1:8801",
     "hint": "汐汐内置的历史数据库查询接口。填了能拿到完整统计（弹幕不截断、营收精确、大航海实付金额、开播时长）"
-  },
-  "xl_bili_auth_file": {
-    "description": "B站登录态文件（可选）",
-    "type": "string",
-    "default": "",
-    "hint": "动态截图需要 B站登录态来提高成功率。填 bilibili-auth.json 的绝对路径；留空则只用 AstrBot 数据目录下的默认位置，不填也能截图，只是成功率略低。"
   },
   "xl_show_avatar": {
     "description": "看板显示主播头像",

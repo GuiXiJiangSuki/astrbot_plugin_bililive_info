@@ -237,15 +237,42 @@ class DynamicNotifier:
             if not items:
                 continue
 
-            # 双保险：过滤直播类动态（开播通知已由 LiveNotifier 负责）
-            items = [
-                x for x in items
-                if str(x.get("type") or "") not in (
-                    "DYNAMIC_TYPE_LIVE_RCMD",
-                    "DYNAMIC_TYPE_LIVE",
-                )
-            ]
+            # ⚠️ 关键：先记下「原始最新 id」，再过滤直播类动态。
+            #
+            # 为什么：
+            #   如果先过滤再取 items[0]，当最新那条恰好是 LIVE_RCMD 时，
+            #   newest_id 会退到第二条（更旧），last_id 就推进不到位，
+            #   下一轮会把中间的动态重新算成「新的」再推一遍 → 重复推送。
+            #
+            #   last_id 必须跟踪「B站动态流的最新位置」，
+            #   而不是「过滤后剩下内容的最新位置」。
+            raw_newest_id = str((items[0] if items else {}).get("id") or "")
+
+            # 过滤直播类动态（开播通知已由 LiveNotifier 负责）
+            #
+            # ⚠️ 要同时检查两个字段：
+            #   · type     → xixi_client 转换后的类型（live_dynamic / av / draw ...）
+            #   · raw_type → B站原始类型（DYNAMIC_TYPE_LIVE_RCMD ...）
+            #
+            # 之前只检查原始类型名，但转换后 type 已经变成 "other"，
+            # 导致直播动态全部漏过过滤器被推送。
+            LIVE_TYPES = (
+                "live_dynamic",
+                "DYNAMIC_TYPE_LIVE_RCMD",
+                "DYNAMIC_TYPE_LIVE",
+            )
+
+            def _is_live_dynamic(x: dict) -> bool:
+                t1 = str(x.get("type") or "")
+                t2 = str(x.get("raw_type") or "")
+                return t1 in LIVE_TYPES or t2 in LIVE_TYPES
+
+            items = [x for x in items if not _is_live_dynamic(x)]
             if not items:
+                # 全是直播动态 → 仍然要推进 last_id，避免下次重复处理
+                if raw_newest_id:
+                    for origin, _info in subs:
+                        self.dstore.set(origin, uid, last_id=raw_newest_id)
                 continue
 
             newest_id = str(items[0].get("id") or "")
@@ -286,13 +313,55 @@ class DynamicNotifier:
                 #    后面的会被跳过（因为下一轮以最新那条为基准，
                 #    中间的动态永远追不回来 → 漏推）。
                 #    现在改为全部推，另设一个安全上限防止极端刷屏。
+                """
+                收集「比 last_id 更新」的动态。
+                ─────────────────────────────────────────────
+                ⚠️ B站动态 id 是雪花算法，数值越大越新。
+                   这里用【数值比较】做硬校验，而不是只靠 break。
+
+                之前踩过的坑（2026-12-03 18:38 实测）：
+                    插件启动瞬间状态未就绪，last_id 判定异常，
+                    导致 fresh 收集越界，把列表第 12 条的旧动态
+                    （id 1240xxx，比 last_id 小 47 亿）也推了出去。
+
+                现在的规则：
+                    ① 精确等于 last_id      → 到边界，break
+                    ② id 数值 ≤ last_id     → 旧动态，跳过（不 break，
+                                              继续往后找，兼容乱序）
+                    ③ id 在 seen_ids 里     → 已推过，跳过
+                    ④ 其余                  → 收进 fresh
+                """
                 fresh: list[dict] = []
+                seen_set = self.dstore.seen_ids(origin, uid)
+
+                # last_id 转数值（不是纯数字就当作 0，退化成「只认 seen_ids」）
+                try:
+                    last_num = int(last_id) if last_id else 0
+                except (TypeError, ValueError):
+                    last_num = 0
+
                 for it in items:
                     iid = str(it.get("id") or "")
-                    if not iid or iid == last_id:
+                    if not iid:
+                        continue
+                    # ① 精确命中边界
+                    if iid == last_id:
                         break
+                    # ② id 数值校验
+                    try:
+                        num = int(iid)
+                    except (TypeError, ValueError):
+                        continue
+                    if last_num and num <= last_num:
+                        # 比 last_id 旧（或相同），绝不推送
+                        continue
+                    # ③ 已推送过
+                    if iid in seen_set:
+                        self.log(f"[动态] {uid} 跳过已推送过的 {iid[:16]}", "debug")
+                        continue
+                    # ④ 收进待推队列
                     fresh.append(it)
-                    if len(fresh) >= 8:   # 安全上限：避免异常情况一次推几十条
+                    if len(fresh) >= 8:
                         break
 
                 if not fresh:
@@ -300,20 +369,33 @@ class DynamicNotifier:
                         f"[动态] {uid} 无新动态（last={last_id[:12]} newest={newest_id[:12]}）",
                         "debug",
                     )
-                    self.dstore.set(origin, uid, last_id=newest_id)
+                    # 用数值更大的那个推进 last_id，避免回退
+                    try:
+                        cur = int(last_id) if last_id else 0
+                        nxt = int(newest_id) if newest_id else 0
+                        if nxt > cur:
+                            self.dstore.set(origin, uid, last_id=newest_id)
+                    except (TypeError, ValueError):
+                        self.dstore.set(origin, uid, last_id=newest_id)
                     continue
 
-                # ── 保护：last_id 不在本次拉取的列表里 ──
-                # 说明距离上次检查期间发了太多条（超过拉取上限），
-                # 或 last_id 是很久以前的。不能把整页都推了，
-                # 只推最新的 3 条，其余丢弃（避免一次刷几十条历史）。
-                found_last = any(str(x.get("id") or "") == last_id for x in items)
-                if not found_last and len(items) > 3:
-                    self.log(
-                        f"[动态] {uid} last_id 超出拉取范围"
-                        f"（{len(items)} 条），只推最新 3 条"
-                    )
-                    fresh = fresh[:3]
+                # ── 二次校验：fresh 里绝不允许出现比 last_id 旧的 ──
+                if last_num:
+                    before = len(fresh)
+                    fresh = [
+                        x for x in fresh
+                        if int(str(x.get("id") or "0") or 0) > last_num
+                    ]
+                    if len(fresh) != before:
+                        self.log(
+                            f"[动态] {uid} 二次过滤掉 {before - len(fresh)} 条旧动态"
+                            f"（id ≤ last_id）",
+                            "warn",
+                        )
+
+                if not fresh:
+                    self.dstore.set(origin, uid, last_id=newest_id)
+                    continue
 
                 self.log(
                     f"[动态] {uid} 发现 {len(fresh)} 条新动态，准备推送"
@@ -325,16 +407,33 @@ class DynamicNotifier:
                     ok = await self._push(origin, info, it)
                     if ok:
                         sent += 1
+                        # 每推成功一条就记入 seen_ids 并**立即存盘**。
+                        #
+                        # ⚠️ 为什么必须立即存盘：
+                        #   AstrBot 支持插件热重载（改代码后自动重载）。
+                        #   重载会清空内存状态，如果这时还没 save()，
+                        #   本轮已推送的记录就丢了 → 重载后当成新动态再推一遍。
+                        #   实测踩过：17:31:09 推了一条，17:31:34 热重载，
+                        #   17:31:43 又推了同一条。
+                        self.dstore.mark_seen(origin, uid, str(it.get("id") or ""))
+                        self.dstore.set(origin, uid, last_id=str(it.get("id") or ""))
+                        self.dstore.save()
                         await asyncio.sleep(1.5)   # 多条连续推送时避免被 QQ 限流
                     else:
                         all_ok = False
 
-                # 只有全部成功才推进 last_id；否则保留旧值，下一轮重试
-                if all_ok:
-                    self.dstore.set(origin, uid, last_id=newest_id)
-                else:
+                # 推进策略：
+                #   · 全部成功 → last_id 推到最新，正常
+                #   · 部分失败 → last_id 也推进到最新，
+                #     失败的那条靠 seen_ids 记录、不会重推（宁可漏推也不重复推）
+                #
+                # ⚠️ 早期实现是「失败就不推进 last_id」，结果下一轮
+                #    又把整批重新算成 fresh，导致已推过的动态重复推送。
+                #    DDBOT 的原则也是「宁可漏，不可重复」。
+                self.dstore.set(origin, uid, last_id=newest_id)
+                if not all_ok:
                     self.log(
-                        f"[动态] {uid} 有推送失败，last_id 不推进（下轮重试）",
+                        f"[动态] {uid} 有推送失败，已记录 seen_ids 防重，last_id 正常推进",
                         "warn",
                     )
 

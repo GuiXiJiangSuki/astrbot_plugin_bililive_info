@@ -186,6 +186,26 @@ class LiveSubscriptionStore:
                 return info
         return None
 
+    def inc_not_live_count(self, origin: str, uid: str) -> int:
+        """连续检测到「未播」的轮数 +1，返回当前计数。
+
+        参考 DDBOT 的做法：B 站接口偶尔会抖动（查询失败或返回异常），
+        单轮检测到未播就推「下播」容易误报。
+        只有连续 N 轮都确认未播，才真的推。
+        """
+        info = self.get(origin, uid)
+        if not info:
+            return 0
+        n = int(info.get("not_live_count") or 0) + 1
+        info["not_live_count"] = n
+        return n
+
+    def clear_not_live_count(self, origin: str, uid: str) -> None:
+        """重置未播计数器（检测到在播时调用）。"""
+        info = self.get(origin, uid)
+        if info and info.pop("not_live_count", None) is not None:
+            return
+
     def set_last_live(self, origin: str, uid: str, live: int) -> None:
         info = self.get(origin, uid)
         if not info:
@@ -336,10 +356,13 @@ class LiveNotifier:
                         changed = True
                 continue
 
-            changed = True
-            self.store.set_last_live(origin, uid, now_live)
-
             if now_live == 1:
+                # 在播：清掉未播计数器（可能之前有误判累积）
+                if info.get("not_live_count"):
+                    info.pop("not_live_count", None)
+                    changed = True
+                changed = True
+                self.store.set_last_live(origin, uid, 1)
                 # 记录开播时刻（下播时算时长用）
                 st = int(anchor.get("liveStart") or 0)
                 if st <= 0:
@@ -348,12 +371,38 @@ class LiveNotifier:
                     st = int(_t.time() * 1000)
                 info["live_start"] = st
                 ok = await self._notify_live(origin, info, anchor)
+                if ok:
+                    sent += 1
             else:
+                """
+                下播：连续 3 轮确认才推送（参考 DDBOT）。
+
+                ⚠️ 为什么需要这个：
+                  B 站接口偶尔会抖动 —— 某轮查询失败、返回字段异常、
+                  或者刚好在开播/下播切换的瞬间。如果一检测到未播就推，
+                  会出现「下播」通知刚发完，下一轮又发「开播」的情况。
+
+                DDBOT 的做法是 IncNotLiveCount，连续 3 轮不到就推。
+                这里保持一致：第 1、2 轮只计数不推也不改 last_live，
+                第 3 轮才确认下播并推送。
+                """
+                cnt = self.store.inc_not_live_count(origin, uid)
+                changed = True   # 计数器要落盘
+                if cnt < 3:
+                    self.log(
+                        f"[订阅] {info.get('uname') or uid} 检测到未播 "
+                        f"（第 {cnt}/3 次确认）",
+                        "debug",
+                    )
+                    continue   # 先不推，也不改 last_live
+                # 确认下播
+                info.pop("not_live_count", None)
+                self.store.set_last_live(origin, uid, 0)
                 ok = await self._notify_end(origin, info, anchor)
                 # 下播后清掉开播时刻，避免下次复用
                 info.pop("live_start", None)
-            if ok:
-                sent += 1
+                if ok:
+                    sent += 1
 
         if changed:
             self.store.save()

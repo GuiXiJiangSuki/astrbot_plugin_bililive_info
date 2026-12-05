@@ -264,14 +264,38 @@ class BiliLiveInfoPlugin(Star):
                         "message": "监听转发未启用",
                     }
                 rules = self.relay.list_rules()
-                # 按群聚合：{group: {group, rooms: [...]}}
+                # 按群聚合：{群openid: {...}}
+                # ─────────────────────────────────────────────
+                # 不能按完整的 group id 聚合！
+                #
+                # qq_official 的会话 id 形如：
+                #     qqbot:GroupMessage:<机器人ID>_<群openid>
+                # 同一个群在不同机器人账号下，group id 完全不同
+                # （机器人ID 那段不一样），按它聚合会把同一个群
+                # 拆成多个卡片（表现：界面上出现 3 个「汐汐魔仙堡」）。
+                #
+                # 所以先剥掉机器人ID，只按「群 openid」聚合，
+                # 同一个 openid 下的多个机器人规则合并到一个卡片里。
                 by_group: dict[str, dict] = {}
                 for r in rules:
                     gid = str(r.get("group") or "")
                     if not gid:
                         continue
-                    g = by_group.setdefault(gid, {"group": gid, "rooms": []})
+                    # 聚合键 = 群 openid（剥掉机器人 ID）
+                    openid = self._group_openid(gid) or gid
+                    g = by_group.setdefault(openid, {
+                        "group": gid,          # 保留第一条的完整 id（删除等操作用）
+                        "openid": openid,
+                        "allGroups": [],       # 这个群涉及的所有完整 group id
+                        "rooms": [],
+                    })
+                    if gid not in g["allGroups"]:
+                        g["allGroups"].append(gid)
                     g["rooms"].append({
+                        # 这条规则自己的完整 group id（含机器人ID），
+                        # 删除/改开关/改价格都要用它精确定位，
+                        # 不能用卡片级的 g["group"]（那只是第一条的）。
+                        "group": gid,
                         "roomId": int(r.get("roomId") or 0),
                         "alias": str(r.get("alias") or ""),
                         "minPrice": float(r.get("minPrice") or 0),
@@ -312,7 +336,8 @@ class BiliLiveInfoPlugin(Star):
                             rm["face"] = ""
                     g["rooms"].sort(key=lambda x: x["roomId"])
                     # 群名（拿不到就空着，页面显示 openid）
-                    gid_openid = self._group_openid(g["group"])
+                    # 聚合键本身就是群 openid，不用再算一遍
+                    gid_openid = g.get("openid") or self._group_openid(g["group"])
                     g["groupOpenid"] = gid_openid
                     try:
                         g["groupName"] = await self._qq_group_name(gid_openid)
