@@ -114,10 +114,14 @@ def _pick(d: dict, *keys, default=""):
     return default
 
 
-def format_event(ev: dict) -> str | None:
+def format_event(ev: dict, anchor: str = "") -> str | None:
     """
     把一个汐汐事件格式化成群消息文本。
     返回 None 表示这类事件不转发。
+
+    anchor：主播名（来自 hello 包的 rooms[].anchor）。
+      转发到多个群时，只看消息分不清是哪个直播间的，
+      所以每条消息都带上主播名。
     """
     kind = str(ev.get("kind") or "")
     if kind not in RELAY_KINDS:
@@ -127,11 +131,15 @@ def format_event(ev: dict) -> str | None:
     uid = ev.get("uid") or 0
     who = f"{uname}({uid})" if uid else uname
 
+    # 主播名前缀：没有主播名就不加（盲盒分支里有同名的 head 变量，别撞名）
+    ahead = f"【{anchor}】" if anchor else ""
+
+
     if kind == "danmaku":
         _t = str(_pick(ev, "text", "message", default="")).strip()
         if not _t:
             return None
-        return f"[弹幕] {who}: {_t}"
+        return f"{ahead}[弹幕] {who}: {_t}"
 
     if kind == "gift":
         """
@@ -154,13 +162,13 @@ def format_event(ev: dict) -> str | None:
         price = ev.get("price")
         coin = str(_pick(ev, "coinType", "coin_type", default="gold"))
         if coin == "silver" or not price:
-            return f"[礼物] {who}{act}了{num}个{name}(免费)"
-        return f"[礼物] {who}{act}了{num}个{name}(¥{_fmt_money(price)})"
+            return f"{ahead}[礼物] {who}{act}了{num}个{name}(免费)"
+        return f"{ahead}[礼物] {who}{act}了{num}个{name}(¥{_fmt_money(price)})"
 
     if kind == "sc":
         price = ev.get("price")
         text = str(_pick(ev, "text", "message", default=""))
-        return f"[醒目留言] {who}说: {text}(¥{_fmt_money(price)})"
+        return f"{ahead}[醒目留言] {who}说: {text}(¥{_fmt_money(price)})"
 
     if kind == "blindbox":
         box = str(_pick(ev, "boxName", default="盲盒"))
@@ -195,12 +203,12 @@ def format_event(ev: dict) -> str | None:
             except (TypeError, ValueError):
                 tail = ""
 
-        return f"[盲盒] {who}{head}{out}{tail}"
+        return f"{ahead}[盲盒] {who}{head}{out}{tail}"
 
     if kind == "guard":
         lv = str(_pick(ev, "levelName", "guardName", default="舰长"))
         # 上舰消息不带金额（用户要求：只显示谁成为了什么舰）
-        return f"[上舰] {who}成为了{lv}"
+        return f"{ahead}[上舰] {who}成为了{lv}"
 
     return None
 
@@ -212,6 +220,10 @@ class RelayForwarder:
     astrbot 那边的推送接口由调用方注入（send_func(group_id, text)），
     这样这个类不直接依赖 AstrBot 的发送 API，好测也好替换。
     """
+
+    # 房间号 → 主播名（hello 包里拿到）。类属性兜底，
+    # 避免 hello 还没到就转发时 self._anchor_of 不存在。
+    _anchor_of: dict = {}
 
     def __init__(
         self,
@@ -502,6 +514,16 @@ class RelayForwarder:
         t = j.get("type")
         if t == "hello":
             rooms = j.get("rooms") or []
+            # 缓存 房间号 → 主播名（转发时要带主播名）
+            self._anchor_of = {}
+            for r in rooms:
+                if not isinstance(r, dict):
+                    continue
+                rid = int(r.get("roomId") or 0)
+                if not rid:
+                    continue
+                name = str(r.get("anchor") or r.get("alias") or "").strip()
+                self._anchor_of[rid] = name
             self.log(f"[转发] 汐汐当前监听 {len(rooms)} 个直播间")
             return
         if t != "event":
@@ -529,7 +551,9 @@ class RelayForwarder:
 
 
 
-        text = format_event(ev)
+        # 主播名（hello 包里缓存的）；没有就退回房间号，至少能分辨是哪个直播间
+        anchor = (self._anchor_of or {}).get(room_id) or ""
+        text = format_event(ev, anchor)
         if not text:
             return
 
