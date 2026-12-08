@@ -2901,20 +2901,116 @@ class BiliLiveInfoPlugin(Star):
 
     @filter.command("查成分")
     async def cmd_profile(self, event: AstrMessageEvent):
-        """占位：后续做 UP 主/观众成分分析。"""
-        yield event.plain_result(
-            "「查成分」功能开发中。\n"
-            "目前可用：\n"
-            "  /查直播 <房间号|名字|UID>\n"
-            "  /查盲盒 <房间号|名字|UID> [用户uid]\n"
-            "  /添加监听 <房间号|名字|UID>\n"
-            "  /监听列表\n"
-            "  /B站订阅 <UID|房间号>   开播/下播通知\n"
-            "  /订阅列表               查本群订阅\n"
-            "  /取消订阅 <UID|房间号>\n"
-            "  /添加监听转发 <房间号>   把直播事件推本群\n"
-            "  /撤销监听转发 <房间号>"
-        )
+        """查 B站用户成分：粉丝牌墙 + 关注列表。
+
+        用法：
+            /查成分 2060418999        UID
+            /查成分 鬼汐酱             昵称（自动搜索）
+
+        实现：profile_analyzer.ProfileClient 拉数据，
+             profile_medal_card.render_medal_card 渲染成图片。
+        """
+        raw = (event.message_str or "").strip()
+        body = self._strip_cmd(raw) if hasattr(self, "_strip_cmd") else ""
+        if not body:
+            body = raw.split(None, 1)[1] if " " in raw else ""
+        body = body.strip()
+        if not body:
+            yield event.plain_result(
+                "用法：/查成分 <UID|昵称>\n"
+                "例：\n"
+                "  /查成分 2060418999\n"
+                "  /查成分 鬼汐酱"
+            )
+            return
+
+        try:
+            from .profile_analyzer import ProfileClient
+            from .profile_medal_card import render_medal_card
+        except ImportError:  # noqa: BLE001
+            try:
+                from profile_analyzer import ProfileClient
+                from profile_medal_card import render_medal_card
+            except ImportError as e:  # noqa: BLE001
+                logger.error(f"[bili_live] 查成分模块缺失: {e}")
+                yield event.plain_result("查成分模块加载失败，请检查插件文件是否完整")
+                return
+
+        # ① 解析成 UID（纯数字当 UID，否则按昵称搜）
+        uid = 0
+        name_hint = ""
+        client = ProfileClient(cookie=getattr(self, "_bili_cookie", "") or "")
+        if body.isdigit():
+            uid = int(body)
+        else:
+            yield event.plain_result(f"正在搜索「{body}」…")
+            try:
+                cands = await client.search_user(body, limit=5)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[bili_live] 搜索用户失败: {e}")
+                cands = []
+            if not cands:
+                yield event.plain_result(
+                    f"没搜到「{body}」\n"
+                    "· 昵称可能有特殊字符/空格\n"
+                    "· 可以直接用 UID：/查成分 <UID>"
+                )
+                return
+            if len(cands) > 1:
+                # 多个候选，列出来让用户选
+                lines = [f"搜到 {len(cands)} 个「{body}」，请用 UID 精确查询："]
+                for c in cands[:5]:
+                    fans = c.get("fans") or 0
+                    lines.append(f"  {c.get('name')}  UID {c.get('uid')}  粉丝 {self._fmt_num(fans)}")
+                lines.append(f"\n用法：/查成分 <UID>")
+                yield event.plain_result("\n".join(lines))
+                return
+            uid = int(cands[0].get("uid") or 0)
+            name_hint = str(cands[0].get("name") or "")
+
+        if not uid:
+            yield event.plain_result("没解析出有效的 UID")
+            return
+
+        yield event.plain_result(f"正在查询 {name_hint or uid} 的成分…")
+
+        # ② 拉数据
+        try:
+            result = await client.analyze(uid)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[bili_live] 查成分失败: {e}", exc_info=True)
+            yield event.plain_result(f"查询失败：{e}")
+            return
+
+        if result.error:
+            yield event.plain_result(f"查询失败：{result.error}")
+            return
+
+        # ③ 渲染成图
+        try:
+            png = render_medal_card(result)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[bili_live] 渲染失败: {e}", exc_info=True)
+            png = None
+
+        u = result.user
+        if png:
+            import base64 as _b64
+            from astrbot.api.message_components import Image as ImageComp
+            yield event.chain_result([
+                ImageComp.fromBase64(_b64.b64encode(png).decode()),
+            ])
+            return
+
+        # 渲染失败就退回文字
+        lines = [
+            f"{u.name}  UID {u.uid}",
+            f"粉丝 {self._fmt_num(u.fans)}  关注 {self._fmt_num(result.follow_total)}",
+            f"粉丝牌 {result.medal_total} 个",
+        ]
+        if result.state_text:
+            lines.append(f"状态：{result.state_text}")
+        yield event.plain_result("\n".join(lines))
 
     # ───────── 工具 ─────────
 

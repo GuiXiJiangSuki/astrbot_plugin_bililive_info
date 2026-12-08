@@ -1597,7 +1597,22 @@ class XixiClient:
             snap.sc = int(s.get("sc") or snap.sc)
             snap.enter = int(s.get("enter") or snap.enter)
             snap.like = int(s.get("like") or snap.like)
-            snap.users = int(stats.get("users") or snap.users)
+            # ⚠️ 独立观众数不能只读 stats 顶层的 users！
+            # ─────────────────────────────────────────────
+            # /api/stats 有 3 个容易混的字段：
+            #   users        累计独立观众（开播以来的总数，可能几万）
+            #   today.users  本场/今日独立观众（雷达要的「观众」）
+            #   stats.*      只有 danmaku/gift/sc/enter/like…，没有 users
+            #
+            # 之前读 stats.get("users") → stats 里没有这个字段 → 恒为 0，
+            # 表现是雷达图「观众」一直显示 0。
+            # 现在优先 today.users，退回顶层 users。
+            _today = stats.get("today") or {}
+            snap.users = int(
+                _today.get("users")
+                or stats.get("users")
+                or snap.users
+            )
             snap.messages = int(stats.get("messages") or snap.messages)
 
         # ── 场次记录（开播/关播时间）──
@@ -1639,25 +1654,29 @@ class XixiClient:
                 if not snap.face:
                     snap.face = str(info.get("face") or "")
 
+        # ── 营收（本场 / 累计）──
+        # ⚠️ 不能放在 if is_current 里！
+        #   之前放在里面，导致查「非当前连接的房间」时营收恒为 0
+        #   （雷达图「营收」显示 0）。
+        #   /gift/summary 是全局汇总，不依赖当前连接，任何房间都能拉。
+        gsum = await self.get_gift_summary()
+        if gsum:
+            all_ = gsum.get("all") or {}
+            today = gsum.get("today") or {}
+            snap.revenue_all = float(all_.get("totalYuan") or 0)
+            snap.revenue_today = float(today.get("totalYuan") or 0)
+            snap.gift_count = int(all_.get("count") or 0) or int(
+                today.get("count") or 0
+            )
+            if snap.is_live_now:
+                snap.revenue_range_label = "本次直播"
+            else:
+                snap.revenue_range_label = "上次直播"
+                if snap.revenue_today:
+                    snap.revenue_all = max(snap.revenue_all, snap.revenue_today)
+
         # 以下实时接口只对「当前连接」的房间有效
         if is_current:
-            # ── 营收（本场 / 累计）──
-            gsum = await self.get_gift_summary()
-            if gsum:
-                all_ = gsum.get("all") or {}
-                today = gsum.get("today") or {}
-                snap.revenue_all = float(all_.get("totalYuan") or 0)
-                snap.revenue_today = float(today.get("totalYuan") or 0)
-                snap.gift_count = int(all_.get("count") or 0) or int(
-                    today.get("count") or 0
-                )
-                if snap.is_live_now:
-                    snap.revenue_range_label = "本次直播"
-                else:
-                    snap.revenue_range_label = "上次直播"
-                    if snap.revenue_today:
-                        snap.revenue_all = max(snap.revenue_all, snap.revenue_today)
-
             # SC 详情
             sc = await self.get_superchats()
             if sc:
