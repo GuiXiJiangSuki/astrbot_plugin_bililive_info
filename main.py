@@ -2999,9 +2999,42 @@ class BiliLiveInfoPlugin(Star):
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"[bili_live] 头像拉取失败: {e}")
 
-        # ③ 渲染成图
+        # ③ 拉粉丝牌上的主播头像
+        # ⚠️ RelationItem.face 存的是 **URL 字符串**，
+        #    而 render_medal_card 的 medal_faces 期望 {uid: bytes}，
+        #    不转的话卡片上的主播头像全是空白。
+        #    并发拉（最多 40 个），单个失败不影响其它。
+        medal_faces: dict[int, bytes] = {}
+        face_urls = {
+            m.uid: m.face
+            for m in result.medals
+            if m.uid and m.face
+        }
+        if face_urls:
+            async def _one(uid: int, url: str):
+                try:
+                    data = await self._fetch_bytes(url)
+                    if data:
+                        medal_faces[uid] = data
+                except Exception:  # noqa: BLE001
+                    pass  # 单个头像失败不影响整体
+
+            try:
+                import asyncio as _aio
+                await _aio.gather(*[
+                    _one(uid, url) for uid, url in list(face_urls.items())[:40]
+                ])
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[bili_live] 粉丝牌头像批量拉取异常: {e}")
+            logger.debug(f"[bili_live] 粉丝牌头像拉到 {len(medal_faces)}/{len(face_urls)} 个")
+
+        # ④ 渲染成图
         try:
-            png = render_medal_card(result, avatar_data=avatar_data)
+            png = render_medal_card(
+                result,
+                avatar_data=avatar_data,
+                medal_faces=medal_faces,
+            )
         except Exception as e:  # noqa: BLE001
             logger.error(f"[bili_live] 渲染失败: {e}", exc_info=True)
             png = None
