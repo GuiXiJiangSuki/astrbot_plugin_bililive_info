@@ -2939,11 +2939,18 @@ class BiliLiveInfoPlugin(Star):
         # ① 解析成 UID（纯数字当 UID，否则按昵称搜）
         uid = 0
         name_hint = ""
-        client = ProfileClient(cookie=getattr(self, "_bili_cookie", "") or "")
+        # ⚠️ 配置字段是 xl_bili_cookie（在 self.astrbot_config 里），
+        #    之前写 getattr(self, "_bili_cookie", "") —— 这个属性不存在，
+        #    所以永远是空字符串 → MedalWall 返回 -101「账号未登录」
+        #    → 粉丝牌被误判成「用户已隐藏」。
+        cookie = str(self._cfg("xl_bili_cookie", "") or "").strip()
+        if not cookie:
+            logger.warning("[bili_live] 未配置 xl_bili_cookie，粉丝牌/关注列表会拉不到")
+        client = ProfileClient(cookie=cookie)
         if body.isdigit():
             uid = int(body)
         else:
-            yield event.plain_result(f"正在搜索「{body}」…")
+            # 不发「正在搜索…」提示（用户要求去掉中间消息，只发最终结果）
             try:
                 cands = await client.search_user(body, limit=5)
             except Exception as e:  # noqa: BLE001
@@ -2970,7 +2977,7 @@ class BiliLiveInfoPlugin(Star):
             yield event.plain_result("没解析出有效的 UID")
             return
 
-        yield event.plain_result(f"正在查询 {name_hint or uid} 的成分…")
+        # 不发「正在查询…」提示（用户要求去掉中间消息）
 
         # ② 拉数据
         try:
