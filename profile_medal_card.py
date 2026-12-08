@@ -222,9 +222,17 @@ def render_medal_card(result, *, avatar_data: bytes | None = None,
     # 判断粉丝牌是否被隐藏：
     #   B站接口返回 count=0 且 list 为空，同时用户有粉丝牌但设置了隐藏。
     #   这种情况在图上明确写出来，避免用户以为查询失败。
-    medal_hidden = (total_medals == 0 and len(medals) == 0)
+    # ⚠️ 区分「用户真隐藏」和「拉取失败（未登录）」。
+    # 之前只要 0 个就显示「用户已隐藏」，但 MedalWall 需要登录态，
+    # 没 Cookie 时返回 -101，这时是「拉不到」而不是「用户隐藏」。
+    medal_err = getattr(result, "medal_error", "") or ""
+    medal_empty = (total_medals == 0 and len(medals) == 0)
+    medal_hidden = medal_empty and not medal_err      # 真的隐藏
+    medal_failed = medal_empty and bool(medal_err)    # 拉取失败
 
-    if medal_hidden:
+    if medal_failed:
+        title_txt = "粉丝牌（拉取失败）"
+    elif medal_hidden:
         title_txt = "粉丝牌（用户已隐藏）"
     else:
         title_txt = f"粉丝牌（共 {total_medals} 个）"
@@ -235,7 +243,10 @@ def render_medal_card(result, *, avatar_data: bytes | None = None,
     #              @ 主播名
     grid_y = sec_y + S(38)
     if not medals:
-        if medal_hidden:
+        if medal_failed:
+            # 接口拿不到数据（通常是未登录），不是用户隐藏
+            hint_txt = f"拉取失败：{medal_err}\n粉丝牌接口需要登录态，请在插件配置里填 B站 Cookie"
+        elif medal_hidden:
             # 用户设置了隐藏粉丝牌，B站接口不返回数据
             hint_txt = "该用户设置了「隐藏粉丝牌」，无法查看"
         else:

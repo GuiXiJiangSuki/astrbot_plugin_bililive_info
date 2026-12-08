@@ -2956,17 +2956,15 @@ class BiliLiveInfoPlugin(Star):
                     "· 可以直接用 UID：/查成分 <UID>"
                 )
                 return
-            if len(cands) > 1:
-                # 多个候选，列出来让用户选
-                lines = [f"搜到 {len(cands)} 个「{body}」，请用 UID 精确查询："]
-                for c in cands[:5]:
-                    fans = c.get("fans") or 0
-                    lines.append(f"  {c.get('name')}  UID {c.get('uid')}  粉丝 {self._fmt_num(fans)}")
-                lines.append(f"\n用法：/查成分 <UID>")
-                yield event.plain_result("\n".join(lines))
-                return
+            # ⚠️ 默认取第一个（用户要求）。
+            # 之前列候选让用户选，但昵称搜索本来就容易撞名，
+            # 每次都要用户再发一次 UID 太麻烦。
+            # 提示里会带上实际查到的名字和 UID，用户发现不对可以用 UID 重查。
             uid = int(cands[0].get("uid") or 0)
             name_hint = str(cands[0].get("name") or "")
+            if len(cands) > 1:
+                others = "、".join(str(c.get("name")) for c in cands[1:4])
+                logger.info(f"[bili_live] 搜「{body}」有 {len(cands)} 个候选，取第一个 {name_hint}（其他：{others}）")
 
         if not uid:
             yield event.plain_result("没解析出有效的 UID")
@@ -2986,9 +2984,17 @@ class BiliLiveInfoPlugin(Star):
             yield event.plain_result(f"查询失败：{result.error}")
             return
 
+        # ③ 拉头像（不传的话卡片上头像位置是空白）
+        avatar_data = None
+        if result.user.face:
+            try:
+                avatar_data = await self._fetch_bytes(result.user.face)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[bili_live] 头像拉取失败: {e}")
+
         # ③ 渲染成图
         try:
-            png = render_medal_card(result)
+            png = render_medal_card(result, avatar_data=avatar_data)
         except Exception as e:  # noqa: BLE001
             logger.error(f"[bili_live] 渲染失败: {e}", exc_info=True)
             png = None

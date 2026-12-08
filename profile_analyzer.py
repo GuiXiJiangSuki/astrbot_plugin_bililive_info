@@ -93,6 +93,10 @@ class ProfileResult:
     follow_complete: bool = True
     # 实际拉到的关注条数
     follow_sampled: int = 0
+    # 粉丝牌拉取失败的原因（空 = 正常拉到或真的没有）
+    #   "账号未登录" → 需要给 ProfileClient 传 cookie
+    #   ""           → 接口正常返回，用户可能真的隐藏了
+    medal_error: str = ""
 
 
 # ─────────────────────────────────────────────
@@ -246,16 +250,28 @@ class ProfileClient:
         """拉粉丝牌（勋章墙），返回 (列表, 总数)。
 
         接口一次返回全部，不需要分页。
+
+        ⚠️ code=-101「账号未登录」时不等于「用户隐藏了粉丝牌」！
+        ─────────────────────────────────────────────
+        MedalWall 是需要登录态的接口，没带 Cookie 就返回 -101。
+        之前这里直接 return [], 0，调用方看到 0 个就判定
+        「用户设置了隐藏粉丝牌」，是误报（截图里鬼汐酱的卡片）。
+        现在把「拿不到」和「真的空」区分开，用 self.medal_error 记录。
         """
+        self.medal_error = ""
         d = await self._get(
             f"https://api.live.bilibili.com/xlive/web-ucenter/user/MedalWall"
             f"?target_id={int(uid)}",
             referer="https://live.bilibili.com/",
         )
         if not d:
+            self.medal_error = "接口无响应"
             return [], 0
-        if d.get("code") != 0:
-            logger.debug(f"[查成分] 粉丝牌 code={d.get('code')} msg={d.get('message')}")
+        code = d.get("code")
+        if code != 0:
+            msg = str(d.get("message") or "")
+            self.medal_error = f"{msg or 'code=' + str(code)}"
+            logger.debug(f"[查成分] 粉丝牌 code={code} msg={msg}")
             return [], 0
         data = d.get("data") or {}
         lst = data.get("list") or []
@@ -365,6 +381,8 @@ class ProfileClient:
         stat_following, stat_follower = stat_res
 
         # 关注总数：优先用 relation/stat（隐私用户也能拿到）
+        # 粉丝牌拉取失败原因（区分「未登录」和「用户真隐藏」）
+        res.medal_error = getattr(self, "medal_error", "") or ""
         res.follow_total = stat_following or ft or len(fl)
         res.medal_total = mt or len(ml)
         res.follow_visible = fvisible
@@ -379,7 +397,15 @@ class ProfileClient:
         if not fvisible:
             bits.append("用户锁关注")
         if res.medal_total == 0 and len(ml) == 0:
-            bits.append("用户隐藏了牌子")
+            # ⚠️ 不能一律说「用户隐藏了牌子」！
+            # MedalWall 需要登录态，没 Cookie 时返回 -101「账号未登录」，
+            # 这时拿不到数据 ≠ 用户隐藏了。
+            # get_medals 会把失败原因记在 self.medal_error 里。
+            err = getattr(self, "medal_error", "") or ""
+            if err:
+                bits.append(f"粉丝牌拉取失败（{err}）")
+            else:
+                bits.append("用户隐藏了牌子")
         res.state_text = "、".join(bits) if bits else "正常"
 
         # 3. 关注列表打标

@@ -1958,6 +1958,22 @@ class XixiClient:
             snap.danmaku_samples = samples
             snap.user_list = _rank_from_timeline(snap.timeline, "danmaku")
 
+            # 独立观众数：从 timeline 里数不同 uid
+            # ⚠️ 之前这个分支从不设置 snap.users，导致查「非当前连接的房间」时
+            #    雷达图「观众」和基础数据「互动」永远是 0。
+            if not snap.users:
+                _uids = set()
+                for _m in (snap.timeline or []):
+                    if isinstance(_m, dict):
+                        _u = _m.get("uid")
+                        if _u:
+                            try:
+                                _uids.add(int(_u))
+                            except (TypeError, ValueError):
+                                pass
+                if _uids:
+                    snap.users = len(_uids)
+
             # 付费排行：已有 SQLite 结果就用（已排序）；否则回退到逐天拉取
             if not snap.payer_list:
                 snap.payer_list = await self.get_payers_full(room_id, days=1)
