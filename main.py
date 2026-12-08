@@ -2256,9 +2256,13 @@ class BiliLiveInfoPlugin(Star):
             # 顺手把它加进汐汐的监听列表 —— 不加的话检测不到状态
             # 注意 add_room 返回 (成功?, 错误信息)，不抛异常
             try:
-                ok, err = await client.add_room(room_id)
-                if not ok:
-                    logger.info(f"[bili_live] 添加监听 {room_id} 未成功: {err}")
+                # ⚠️ room_id 可能是 0（UP主没开通直播），不能拿去添加监听
+                if room_id:
+                    ok, err = await client.add_room(room_id)
+                    if not ok:
+                        logger.info(f"[bili_live] 添加监听 {room_id} 未成功: {err}")
+                else:
+                    logger.info(f"[bili_live] {uname or uid} 没有直播间，跳过添加监听")
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[bili_live] 自动添加监听失败 {room_id}: {e}")
 
@@ -2516,27 +2520,59 @@ class BiliLiveInfoPlugin(Star):
             if info and info.get("room_id"):
                 return str(uid), info, ""
 
-            # 不在监听列表 → 用 B 站官方接口确认这个 UID 是不是主播
+            # 不在监听列表 → 确认这个 UID 是真实用户
+            # ⚠️ 先用直播接口（get_master_brief_by_uid），
+            #    它对没开通直播的 UP主返回空 → 之前直接判「找不到主播」。
+            #    所以再用空间接口（ProfileClient.get_user）兜底，
+            #    空间接口对任何用户都有效。
             try:
                 master = await client.get_master_brief_by_uid(uid)
             except Exception:  # noqa: BLE001
                 master = None
             if not master or not master.get("uname"):
+                # 直播接口查不到 → 试空间接口（UP主可能没开播/没直播间）
+                try:
+                    from .profile_analyzer import ProfileClient as _PC
+                except ImportError:  # noqa: BLE001
+                    try:
+                        from profile_analyzer import ProfileClient as _PC  # type: ignore
+                    except ImportError:  # noqa: BLE001
+                        _PC = None  # type: ignore
+                if _PC is not None:
+                    try:
+                        _ck = str(self._cfg("xl_bili_cookie", "") or "").strip()
+                        _u = await _PC(cookie=_ck).get_user(int(uid))
+                        if _u and _u.name:
+                            master = {"uname": _u.name, "face": _u.face}
+                            logger.info(
+                                f"[bili_live] UID {uid} 无直播间，"
+                                f"用空间接口确认：{_u.name}"
+                            )
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug(f"[bili_live] 空间接口查询失败: {e}")
+
+            if not master or not master.get("uname"):
                 return "", {}, (
-                    f"❌ 找不到 UID {raw} 对应的主播。\n"
-                    "请确认 UID 是否正确（主播个人空间地址里的数字）。\n\n"
-                    "提示：本指令只认 UID 和主播名字，不再支持房间号。"
+                    f"❌ 找不到 UID {raw} 对应的用户。\n"
+                    "请确认 UID 是否正确（个人空间地址里的数字）。\n\n"
+                    "提示：本指令只认 UID 和用户名字，不再支持房间号。"
                 )
 
             # 用 UID 反查房间号
+            # ⚠️ 不要求必须有直播间！
+            #   UP主可能没开通直播（rid=0），但动态通知照样要能订阅。
+            #   之前这里没 rid 就直接报错「没有开通直播间，无法订阅」，
+            #   导致不直播的 UP主订阅不了（用户反馈的问题）。
+            #   现在 rid=0 也放行，只是开播通知不会触发（本来也没直播）。
             rid = 0
             try:
                 rid = await client.resolve_uid_to_room(uid)
             except Exception:  # noqa: BLE001
                 rid = 0
             if not rid:
-                return "", {}, (
-                    f"❌ UID {raw}（{master.get('uname')}）没有开通直播间，无法订阅。"
+                logger.info(
+                    f"[bili_live] UID {uid}（{master.get('uname')}）没有直播间，"
+                    f"只订阅动态通知"
                 )
 
             # 防呆：确认这个 UID 真的是「主播」，不是普通用户
@@ -2598,32 +2634,83 @@ class BiliLiveInfoPlugin(Star):
             pass
 
         # 2) 走 B 站搜索
+        # ⚠️ 不用 client.search_anchor_by_name！
+        #   它请求 /x/web-interface/search/type（无 wbi 前缀、无 Cookie），
+        #   会被 412 风控直接返回 HTML，搜不到任何人。
+        #   profile_analyzer.ProfileClient.search_user 用的是
+        #   /x/web-interface/wbi/search/type + Sec-Fetch-* 头 + Cookie，能搜到。
+        uid2 = 0
+        uname2 = ""
         try:
-            rid2, uname2, uid2 = await client.search_anchor_by_name(name)
-        except Exception:  # noqa: BLE001
-            rid2, uname2, uid2 = 0, "", 0
-        if rid2 and uid2:
+            from .profile_analyzer import ProfileClient
+        except ImportError:  # noqa: BLE001
+            try:
+                from profile_analyzer import ProfileClient  # type: ignore
+            except ImportError:  # noqa: BLE001
+                ProfileClient = None  # type: ignore
+
+        if ProfileClient is not None:
+            try:
+                _cookie = str(self._cfg("xl_bili_cookie", "") or "").strip()
+                _pc = ProfileClient(cookie=_cookie)
+                cands = await _pc.search_user(name, limit=5)
+                if cands:
+                    uid2 = int(cands[0].get("uid") or 0)
+                    uname2 = str(cands[0].get("name") or "")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[bili_live] 搜索用户失败: {e}")
+
+        # 兜底：老接口（可能还是搜不到，但保留）
+        if not uid2:
+            try:
+                _rid, uname2, uid2 = await client.search_anchor_by_name(name)
+            except Exception:  # noqa: BLE001
+                uid2, uname2 = 0, ""
+
+        if uid2:
+            # ⚠️ 不要求必须有直播间！
+            #   UP主可能没开通直播（room_id = 0），但动态通知照样要能订阅。
+            #   之前这里判断 `if rid2 and uid2`，没直播间就整个失败。
             face = ""
             try:
-                brief = await client.get_master_brief_by_uid(int(uid2))
-                face = str(brief.get("face") or "")
+                # ⚠️ 不用 client.get_master_brief_by_uid！
+                #   它走 get_status_info_by_uids（直播间接口），
+                #   对没开通直播的 UP主返回空 → uname/face 都拿不到。
+                #   ProfileClient.get_user 走空间卡片接口，任何用户都能查。
+                if ProfileClient is not None:
+                    _pc2 = ProfileClient(cookie=_cookie)
+                    _u = await _pc2.get_user(int(uid2))
+                    face = str(_u.face or "")
+                    if _u.name and not uname2:
+                        uname2 = _u.name
+                else:
+                    brief = await client.get_master_brief_by_uid(int(uid2)) or {}
+                    face = str(brief.get("face") or "")
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[bili_live] 取用户信息失败: {e}")
+
+            rid2 = 0
+            try:
+                rid2 = await client.resolve_uid_to_room(int(uid2))
             except Exception:  # noqa: BLE001
-                pass
+                rid2 = 0
+
             return str(uid2), {
                 "uid": str(uid2),
                 "uname": uname2 or name,
-                "room_id": int(rid2),
+                "room_id": int(rid2 or 0),
                 "live_status": 0,
                 "title": "",
                 "face": face,
             }, ""
 
         return "", {}, (
-            f"❌ 没找到主播「{name}」。\n"
+            f"❌ 没找到用户「{name}」。\n"
             "可能原因：\n"
             "· 名字拼写不对（注意繁简、大小写）\n"
-            "· B站搜索被限流（稍后重试）\n\n"
-            "建议改用 UID：/B站订阅 <主播UID>"
+            "· B站搜索被限流（稍后重试）\n"
+            "· 插件没配 B站 Cookie（搜索需要登录态）\n\n"
+            "建议改用 UID：/B站订阅 <用户UID>"
         )
 
     async def _resolve_uid_or_room(self, client: XixiClient, raw: str) -> tuple[str, dict]:
